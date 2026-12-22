@@ -20,6 +20,8 @@
 //   GET  /api/me         Header: Authorization: Bearer t  -> { ok, user, progress }
 //   GET  /api/ping                                       -> { ok, service }（登录界面的状态灯用）
 //   POST /api/progress   Header: Bearer + { progress }    -> { ok }
+//   POST /api/rename     Header: Bearer + { name }        -> { ok, user }（改名迁移主键）
+//   POST /api/account/delete  Header: Bearer              -> { ok, adminNameKept }（数据全删，流水留作审计）
 // 积分（账号就是积分账户，仅登录后可用）：
 //   GET  /api/points[?leaderboard=1]     Header: Bearer  -> { ok, user, balance, ledger [, leaderboard] }
 //   GET  /api/points/leaderboard         Header: Bearer  -> { ok, players, count, me }
@@ -880,6 +882,111 @@ async function apiSaveProgress(request, response)
     sendJson(response, 200, { ok: true })
 }
 
+// ———— 个人资料：改名 / 注销 ————
+
+// 改昵称：把 users 主键连同钱包 / 进度 / 会话 / 流水一起迁到新名字。
+// 管理员名单是保留字，能改过去等于自己造一个 admin，所以先挡掉。
+async function apiRename(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const body = await readJsonBody(request)
+    const display = body && typeof body.name === 'string' ? body.name.trim() : ''
+
+    if(!/^[\u4e00-\u9fa5A-Za-z0-9_-]{2,16}$/.test(display))
+        return sendJson(response, 400, { error: 'invalidName' })
+
+    const key = usernameKey(display)
+
+    if(ADMIN_USERNAMES.has(key))
+        return sendJson(response, 403, { error: 'reserved' })
+
+    // 归一化之后还是自己：只换显示名，不动主键（省一次迁移，也不会自己和自己撞名）
+    if(key === account.username)
+    {
+        db.prepare('UPDATE users SET display = ? WHERE username = ?').run(display, account.username)
+        return sendJson(response, 200, { ok: true, user: { ...account, nickname: display } })
+    }
+
+    if(db.prepare('SELECT username FROM users WHERE username = ?').get(key))
+        return sendJson(response, 409, { error: 'registered' })
+
+    try
+    {
+        withTransaction(() =>
+        {
+            db.prepare(`
+                INSERT INTO users (username, display, password_hash, salt, password_print, role, created_at)
+                SELECT ?, ?, password_hash, salt, password_print, role, created_at
+                FROM users WHERE username = ?
+            `).run(key, display, account.username)
+
+            db.prepare('UPDATE wallets SET username = ? WHERE username = ?').run(key, account.username)
+            db.prepare('UPDATE progress SET username = ? WHERE username = ?').run(key, account.username)
+            db.prepare('UPDATE sessions SET username = ? WHERE username = ?').run(key, account.username)
+            db.prepare('UPDATE point_ledger SET from_username = ? WHERE from_username = ?').run(key, account.username)
+            db.prepare('UPDATE point_ledger SET to_username = ? WHERE to_username = ?').run(key, account.username)
+            db.prepare('DELETE FROM users WHERE username = ?').run(account.username)
+        })
+    }
+    catch(error)
+    {
+        console.error('改名失败：', error)
+        return sendJson(response, 500, { error: 'server' })
+    }
+
+    console.log(`✏️ 改名：${account.username} → ${key}`)
+
+    // 余额没变，但在线名片上的名字变了，让多人服务刷新一下
+    notifyMultiplayer([ key ])
+
+    sendJson(response, 200, { ok: true, user: { ...account, username: key, nickname: display } })
+}
+
+// 删除账号：库里的数据全删，但管理员名单（admins.json / .env）是文件不是数据，
+// 所以管理员名删号后仍留在名单里，重新注册同名依旧恢复 admin。
+// point_ledger 不动：历史流水是客观记录，留着当审计。
+async function apiAccountDelete(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const adminNameKept = ADMIN_USERNAMES.has(account.username)
+
+    try
+    {
+        withTransaction(() =>
+        {
+            db.prepare('DELETE FROM wallets WHERE username = ?').run(account.username)
+            db.prepare('DELETE FROM progress WHERE username = ?').run(account.username)
+            db.prepare('DELETE FROM sessions WHERE username = ?').run(account.username)
+            db.prepare('DELETE FROM users WHERE username = ?').run(account.username)
+        })
+    }
+    catch(error)
+    {
+        console.error('删除账号失败：', error)
+        return sendJson(response, 500, { error: 'server' })
+    }
+
+    console.log(`🗑 删除账号：${account.username}${adminNameKept ? '（管理员名保留在名单）' : ''}`)
+
+    notifyMultiplayer([ account.username ])
+
+    sendJson(response, 200, { ok: true, adminNameKept })
+}
+
 // ———— 积分（账号就是积分账户）————
 
 function requireAccount(request, response)
@@ -1415,6 +1522,12 @@ function handleRequest(request, response)
 
     if(request.method === 'POST' && pathname === '/api/progress')
         return route(apiSaveProgress)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/rename')
+        return route(apiRename)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/account/delete')
+        return route(apiAccountDelete)(request, response)
 
     if(request.method === 'GET' && pathname === '/api/me')
         return route(apiMe)(request, response)

@@ -184,12 +184,27 @@ export class Points
 
             <div class="points-panel js-points-panel" role="dialog" aria-modal="false" aria-labelledby="points-title">
                 <header class="points-head">
+                    <span class="profile-avatar js-profile-avatar" aria-hidden="true">P</span>
                     <div class="titles">
-                        <div class="title" id="points-title" data-i18n="points.title">Points</div>
+                        <div class="title-row">
+                            <span class="title js-profile-name" id="points-title">Player</span>
+                            <button class="profile-rename js-profile-rename" type="button" title="改名" aria-label="改名">&#9998;</button>
+                            <button class="profile-rename profile-del js-profile-del" type="button" title="删除账号" aria-label="删除账号">&#128465;</button>
+                        </div>
                         <div class="sub js-points-sub">Rookie · 0 / 400</div>
+                    </div>
+                    <div class="profile-level" aria-hidden="true">
+                        <span class="profile-level-num js-profile-level">1</span>
+                        <span class="profile-level-label">LV</span>
                     </div>
                     <button class="points-close js-points-close" data-i18n-aria="points.close">&#215;</button>
                 </header>
+                <div class="profile-track" aria-hidden="true"><span class="profile-fill js-profile-fill"></span></div>
+                <form class="profile-form js-profile-form" hidden>
+                    <input class="js-profile-input" maxlength="16" autocomplete="off" spellcheck="false" placeholder="2~16 位，中文/字母/数字/_/-">
+                    <button type="submit">保存</button>
+                    <button type="button" class="js-profile-cancel">取消</button>
+                </form>
                 <nav class="points-tabs" role="tablist" aria-label="Points">
                     <button class="js-points-tab is-active" role="tab" aria-selected="true" aria-controls="points-pane-overview" id="points-tab-overview" tabindex="0" data-pane="overview" data-i18n="points.tab.overview">Overview</button>
                     <button class="js-points-tab" role="tab" aria-selected="false" aria-controls="points-pane-rankings" id="points-tab-rankings" tabindex="-1" data-pane="rankings" data-i18n="points.tab.rankings">Rankings</button>
@@ -221,6 +236,14 @@ export class Points
         this.floatElement = this.element.querySelector('.js-points-float')
         this.panelElement = this.element.querySelector('.js-points-panel')
         this.subElement = this.element.querySelector('.js-points-sub')
+        this.profileNameElement = this.element.querySelector('.js-profile-name')
+        this.profileAvatarElement = this.element.querySelector('.js-profile-avatar')
+        this.profileLevelElement = this.element.querySelector('.js-profile-level')
+        this.profileFillElement = this.element.querySelector('.js-profile-fill')
+        this.profileRenameElement = this.element.querySelector('.js-profile-rename')
+        this.profileDelElement = this.element.querySelector('.js-profile-del')
+        this.profileFormElement = this.element.querySelector('.js-profile-form')
+        this.profileInputElement = this.element.querySelector('.js-profile-input')
         this.bodyElement = this.element.querySelector('.js-points-body')
         this.tabElements = [ ...this.element.querySelectorAll('.js-points-tab') ]
         this.paneElements = [ ...this.element.querySelectorAll('.js-points-pane') ]
@@ -244,6 +267,30 @@ export class Points
         {
             event.preventDefault()
             this.togglePanel(false)
+        })
+
+        // 改名：点铅笔就地展开表单，取消/Esc 收起
+        this.profileRenameElement.addEventListener('click', (event) =>
+        {
+            event.preventDefault()
+            this.openRenameForm()
+        })
+
+        this.profileFormElement.querySelector('.js-profile-cancel').addEventListener('click', () =>
+        {
+            this.closeRenameForm()
+        })
+
+        this.profileFormElement.addEventListener('submit', (event) =>
+        {
+            event.preventDefault()
+            this.submitRename()
+        })
+
+        this.profileDelElement.addEventListener('click', (event) =>
+        {
+            event.preventDefault()
+            this.deleteAccount()
         })
 
         for(const tab of this.tabElements)
@@ -329,6 +376,7 @@ export class Points
         this.nickname = account.user.nickname || account.user.username
         this.isAdmin = account.user.role === 'admin'
         this.pointsReady = true
+        this.renderProfile()
 
         this.setNetwork()
         this.syncState()
@@ -496,6 +544,7 @@ export class Points
                 this.nickname = data.user.nickname
 
             this.isAdmin = data.user.role === 'admin'
+            this.renderProfile()
         }
 
         this.applyBalance(data.balance)
@@ -1092,6 +1141,11 @@ export class Points
             : `${this.state.balance.toLocaleString('en-US')} · ${I18n.t('points.maxTier')}`
 
         this.subElement.textContent = `${tierLabel(tier.name)} · ${nextText}`
+
+        // 面板头部：等级、档内进度、头像配色（名字与首字母交给 renderProfile）
+        this.profileLevelElement.textContent = index + 1
+        this.profileFillElement.style.width = `${(within * 100).toFixed(1)}%`
+        this.profileAvatarElement.style.setProperty('--tier-color', color)
     }
 
     renderHud()
@@ -1133,6 +1187,168 @@ export class Points
         {
             this.flowElement.classList.remove('is-visible')
         }, 4000)
+    }
+
+    // ---- 个人资料 ----
+
+    // 昵称与首字母头像（彩蛋播完也回到这里）
+    renderProfile()
+    {
+        const name = this.nickname || this.username || 'Player'
+
+        this.profileNameElement.textContent = name
+        this.profileAvatarElement.textContent = name.slice(0, 1).toUpperCase()
+    }
+
+    openRenameForm()
+    {
+        this.profileFormElement.hidden = false
+        this.profileInputElement.value = this.nickname || this.username || ''
+        this.profileInputElement.focus()
+        this.profileInputElement.select()
+    }
+
+    closeRenameForm()
+    {
+        this.profileFormElement.hidden = true
+    }
+
+    async submitRename()
+    {
+        const next = this.profileInputElement.value.trim()
+
+        if(!/^[\u4e00-\u9fa5A-Za-z0-9_-]{2,16}$/.test(next))
+        {
+            this.toast('2~16 位，只能中文、字母、数字、_ 或 -')
+            return
+        }
+
+        if(next.toLowerCase() === this.username)
+        {
+            this.closeRenameForm()
+            return
+        }
+
+        const result = await this.account.request('/api/rename', { body: { name: next } })
+
+        if(!result.ok)
+        {
+            this.toast(
+                result.error === 'registered' ? '这个名字已经被占用了'
+                    : result.error === 'reserved' ? '这个名字是管理员保留名，不能使用'
+                        : result.error === 'network' ? '网络错误，改名失败' : '改名失败'
+            )
+            return
+        }
+
+        this.username = result.data.user?.username || next.toLowerCase()
+        this.nickname = result.data.user?.nickname || next
+        this.closeRenameForm()
+        this.renderProfile()
+        this.toast('改名成功')
+    }
+
+    // 注销账号：不可逆，连问两次；删完在头像位置播一次彩蛋，再回登录界面
+    async deleteAccount()
+    {
+        const confirmText = '你确定吗，这是删除账号！！！'
+
+        if(!await this.confirmDelete(confirmText))
+            return
+
+        if(!await this.confirmDelete(confirmText))
+            return
+
+        const result = await this.account.request('/api/account/delete', { body: {} })
+
+        if(!result.ok)
+        {
+            this.toast(result.error === 'network' ? '网络错误，删除失败' : '删除失败')
+            return
+        }
+
+        this.playAvatarEaster()
+
+        this.toast(result.data.adminNameKept
+            ? '账号已删除；这个名字还在管理员名单里，重新注册可恢复权限'
+            : '账号已删除')
+
+        window.setTimeout(() => this.account.logout(), 2600)
+    }
+
+    // 游戏内确认弹窗：返回 Promise<boolean>
+    confirmDelete(text)
+    {
+        return new Promise((resolve) =>
+        {
+            const mask = document.createElement('div')
+            mask.className = 'points-confirm'
+            mask.innerHTML = `
+                <div class="points-confirm-box">
+                    <p class="points-confirm-text">${escapeHtml(text)}</p>
+                    <div class="points-confirm-actions">
+                        <button type="button" class="points-confirm-cancel">取消</button>
+                        <button type="button" class="points-confirm-ok">确定</button>
+                    </div>
+                </div>`
+
+            const close = (result) =>
+            {
+                mask.remove()
+                resolve(result)
+            }
+
+            mask.addEventListener('click', (event) => event.stopPropagation())
+            mask.querySelector('.points-confirm-cancel').addEventListener('click', () => close(false))
+            mask.querySelector('.points-confirm-ok').addEventListener('click', () => close(true))
+
+            this.panelElement.appendChild(mask)
+        })
+    }
+
+    // 彩蛋：头像位置播放一次维什戴尔动图，约 2.6 秒后换回首字母
+    playAvatarEaster()
+    {
+        if(this.easterTimer)
+            window.clearTimeout(this.easterTimer)
+
+        // 带时间戳，保证每次点都从头播，而不是停在缓存里的最后一帧
+        this.profileAvatarElement.innerHTML = `<img src="/easter/vishel.gif?t=${Date.now()}" alt="" draggable="false">`
+
+        this.easterTimer = window.setTimeout(() =>
+        {
+            this.easterTimer = null
+            this.renderProfile()
+        }, 2600)
+    }
+
+    // 面板内轻提示：改名 / 注销的结果都靠它说话
+    toast(text)
+    {
+        if(!text)
+            return
+
+        if(this.toastTimer)
+            window.clearTimeout(this.toastTimer)
+
+        let element = this.panelElement.querySelector('.js-points-toast')
+
+        if(!element)
+        {
+            element = document.createElement('div')
+            element.className = 'points-toast js-points-toast'
+            element.setAttribute('role', 'status')
+            element.setAttribute('aria-live', 'polite')
+            this.panelElement.appendChild(element)
+        }
+
+        element.textContent = text
+        element.classList.add('is-visible')
+
+        this.toastTimer = window.setTimeout(() =>
+        {
+            element.classList.remove('is-visible')
+        }, 2400)
     }
 
     // ---- 面板 ----
