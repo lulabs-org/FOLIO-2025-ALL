@@ -170,7 +170,9 @@ export class RemotePlayers
         {
             if(child.isMesh)
             {
-                child.castShadow = true
+                // 别人的车不投影：一辆车 19 个绘制批次、13 万顶点，
+                // 每人再算一遍阴影会让 GPU 压力翻倍，而远处的车影子根本看不清
+                child.castShadow = false
                 child.receiveShadow = true
             }
         })
@@ -243,9 +245,20 @@ export class RemotePlayers
     update()
     {
         const renderTime = performance.now() - INTERPOLATION_DELAY
+        const vehicle = this.game.physicalVehicle
 
         for(const player of this.players.values())
         {
+            // 超出显示距离的车干脆不画：服务端虽然已经在 200m 边界停止转发，
+            // 但本地还会留最后几帧，没必要继续渲染十几万个顶点
+            if(vehicle && vehicle.position.distanceTo(player.object.position) > MAX_DISTANCE)
+            {
+                player.object.visible = false
+                continue
+            }
+
+            player.object.visible = true
+
             const snapshots = player.snapshots
 
             if(!snapshots.length)

@@ -62,7 +62,7 @@ loadDotEnv()
 
 const PORT = Number(process.env.MULTIPLAYER_PORT || 3200)
 const HOST = process.env.MULTIPLAYER_HOST || '127.0.0.1'
-const ACCOUNT_URL = process.env.ACCOUNT_URL || 'http://localhost:3000'
+const ACCOUNT_URL = process.env.ACCOUNT_URL || 'http://127.0.0.1:3000'
 const INTERNAL_SECRET = process.env.MULTIPLAYER_INTERNAL_SECRET || ''
 
 const PLAYER_TTL = 60 * 1000
@@ -291,6 +291,11 @@ function broadcastPoses()
         }
 
         if(!list.length)
+            continue
+
+        // 对方网络跟不上时别把消息堆在服务端内存里：积压超过 256KB 就跳过这一帧。
+        // 位姿是覆盖式的，丢几帧最多让对面车晚一点到位，不会出错
+        if(client.bufferedAmount > 256 * 1024)
             continue
 
         client.send(msgpack.encode({ type: 'poses', players: list }))
