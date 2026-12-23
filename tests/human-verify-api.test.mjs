@@ -6,7 +6,7 @@
 //   - /api/register、/api/login 必须带有效 verifyToken，否则 403 { error: 'captcha' }
 //   - 通行证绑动作（login / register 不能混用）、只能核销一次、密码错了也要重新验证
 //   - 错答案扣次数，三次机会用完题目作废；拿到题立刻交卷（minSolveMs）算错
-//   - pow 题型；HUMAN_VERIFY=off 时整段关闭
+//   - pow 题型、shape 题型、trace 题型、rotate 题型、input 题型；HUMAN_VERIFY=off 时整段关闭
 //
 // 同一份文件会被 apply-to-folio.mjs 复制到 FOLIO 的 tests/human-verify-api.test.mjs，
 // 所以既能在 FOLIO 里跑（npm test），也能在 人机验证 工作区里对着 _mirror 跑。
@@ -158,7 +158,7 @@ async function api(base, pathname, options = {})
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 // 各题型最短作答时间（服务端默认 minSolveMs），测试里多等一点免得踩线
-const TYPE_WAIT_MS = { click: 420, slider: 320, pow: 0 }
+const TYPE_WAIT_MS = { click: 420, slider: 320, pow: 0, shape: 520, trace: 480, rotate: 440, input: 360 }
 
 async function issue(base, action)
 {
@@ -503,6 +503,197 @@ test('人机验证：pow 题型（无感工作量证明）', async () =>
         const wrong = await api(base, '/api/verify/answer', {
             method: 'POST',
             body: { id: other.id, answer: { nonce: badNonce }, behavior: {} },
+        })
+
+        assert.equal(wrong.status, 400)
+        assert.equal(wrong.data.error, 'failed')
+        assert.equal(wrong.data.attemptsLeft, 2)
+    }
+    finally
+    {
+        await stopServer(server)
+    }
+})
+
+test('人机验证：rotate 题型（旋转摆正）', async () =>
+{
+    const server = await startServer({ HUMAN_VERIFY_TYPES: 'rotate' })
+
+    try
+    {
+        const { base } = server
+        const solved = await solve(base, 'register')
+
+        assert.equal(solved.challenge.type, 'rotate')
+        assert.ok(solved.challenge.image.startsWith('data:image/png;base64,'))
+        assert.equal(solved.challenge.width, 200)
+        assert.equal(solved.challenge.height, 200)
+        assert.equal('angle' in solved.challenge, false)
+        assert.equal(typeof solved.challenge.testAnswer.answer.angle, 'number')
+
+        const registered = await api(base, '/api/register', {
+            method: 'POST',
+            body: { username: 'rotateplayer', password: PASSWORD, verifyToken: solved.token },
+        })
+
+        assert.equal(registered.status, 200)
+        assert.equal(registered.data.ok, true)
+
+        // 角度偏 20° 被拒：扣一次机会
+        const other = await issue(base, 'login')
+
+        await sleep(TYPE_WAIT_MS.rotate)
+
+        const wrong = await api(base, '/api/verify/answer', {
+            method: 'POST',
+            body: {
+                id: other.id,
+                answer: { angle: (other.testAnswer.answer.angle + 20) % 360 },
+                behavior: other.testAnswer.behavior,
+            },
+        })
+
+        assert.equal(wrong.status, 400)
+        assert.equal(wrong.data.error, 'failed')
+        assert.equal(wrong.data.attemptsLeft, 2)
+    }
+    finally
+    {
+        await stopServer(server)
+    }
+})
+
+test('人机验证：shape 题型（图形找同）', async () =>
+{
+    const server = await startServer({ HUMAN_VERIFY_TYPES: 'shape' })
+
+    try
+    {
+        const { base } = server
+        const solved = await solve(base, 'register')
+
+        assert.equal(solved.challenge.type, 'shape')
+        assert.ok(solved.challenge.target.startsWith('<svg'))
+        assert.ok(Array.isArray(solved.challenge.options) && solved.challenge.options.length >= 3)
+        assert.equal('answerIndex' in solved.challenge, false)
+        assert.equal(typeof solved.challenge.testAnswer.answer.index, 'number')
+
+        const registered = await api(base, '/api/register', {
+            method: 'POST',
+            body: { username: 'shapeplayer', password: PASSWORD, verifyToken: solved.token },
+        })
+
+        assert.equal(registered.status, 200)
+        assert.equal(registered.data.ok, true)
+
+        // 选错下标被拒：扣一次机会
+        const other = await issue(base, 'login')
+
+        await sleep(TYPE_WAIT_MS.shape)
+
+        const wrongIndex = (other.testAnswer.answer.index + 1) % other.options.length
+        const wrong = await api(base, '/api/verify/answer', {
+            method: 'POST',
+            body: {
+                id: other.id,
+                answer: { index: wrongIndex },
+                behavior: other.testAnswer.behavior,
+            },
+        })
+
+        assert.equal(wrong.status, 400)
+        assert.equal(wrong.data.error, 'failed')
+        assert.equal(wrong.data.attemptsLeft, 2)
+    }
+    finally
+    {
+        await stopServer(server)
+    }
+})
+
+test('人机验证：trace 题型（轨迹描线）', async () =>
+{
+    const server = await startServer({ HUMAN_VERIFY_TYPES: 'trace' })
+
+    try
+    {
+        const { base } = server
+        const solved = await solve(base, 'register')
+
+        assert.equal(solved.challenge.type, 'trace')
+        assert.ok(solved.challenge.svg.startsWith('<svg'))
+        assert.ok(solved.challenge.start && Number.isFinite(solved.challenge.start.x))
+        assert.ok(solved.challenge.end && Number.isFinite(solved.challenge.end.x))
+        assert.equal('points' in solved.challenge, false)
+        assert.ok(Array.isArray(solved.challenge.testAnswer.behavior.trace))
+
+        const registered = await api(base, '/api/register', {
+            method: 'POST',
+            body: { username: 'traceplayer', password: PASSWORD, verifyToken: solved.token },
+        })
+
+        assert.equal(registered.status, 200)
+        assert.equal(registered.data.ok, true)
+
+        // 缺失轨迹被拒：扣一次机会
+        const other = await issue(base, 'login')
+
+        await sleep(TYPE_WAIT_MS.trace)
+
+        const wrong = await api(base, '/api/verify/answer', {
+            method: 'POST',
+            body: { id: other.id, answer: {}, behavior: {} },
+        })
+
+        assert.equal(wrong.status, 400)
+        assert.equal(wrong.data.error, 'failed')
+        assert.equal(wrong.data.attemptsLeft, 2)
+    }
+    finally
+    {
+        await stopServer(server)
+    }
+})
+
+test('人机验证：input 题型（字符输入）', async () =>
+{
+    const server = await startServer({ HUMAN_VERIFY_TYPES: 'input' })
+
+    try
+    {
+        const { base } = server
+        const solved = await solve(base, 'register')
+
+        assert.equal(solved.challenge.type, 'input')
+        assert.ok(solved.challenge.image.startsWith('data:image/png;base64,'))
+        assert.equal(solved.challenge.width, 240)
+        assert.equal(solved.challenge.height, 72)
+        assert.equal(solved.challenge.length, 4)
+        assert.equal('text' in solved.challenge, false)
+        assert.equal(typeof solved.challenge.testAnswer.answer.text, 'string')
+
+        const registered = await api(base, '/api/register', {
+            method: 'POST',
+            body: { username: 'inputplayer', password: PASSWORD, verifyToken: solved.token },
+        })
+
+        assert.equal(registered.status, 200)
+        assert.equal(registered.data.ok, true)
+
+        // 文本错一个字符被拒：扣一次机会
+        const other = await issue(base, 'login')
+
+        await sleep(TYPE_WAIT_MS.input)
+
+        const lastChar = other.testAnswer.answer.text.slice(-1)
+        const wrongText = other.testAnswer.answer.text.slice(0, -1) + (lastChar === 'Z' ? 'Y' : 'Z')
+        const wrong = await api(base, '/api/verify/answer', {
+            method: 'POST',
+            body: {
+                id: other.id,
+                answer: { text: wrongText },
+                behavior: other.testAnswer.behavior,
+            },
         })
 
         assert.equal(wrong.status, 400)

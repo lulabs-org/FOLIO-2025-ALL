@@ -3,7 +3,7 @@
     "version": "1.0.0",
     "private": true,
     "type": "module",
-    "description": "可复用的登录人机验证模块（点选文字 / 滑动拼图 / 工作量证明）：服务端纯 Node 内置模块，前端零依赖 ES Module",
+    "description": "可复用的登录人机验证模块（点选文字 / 滑动拼图 / 工作量证明 / 图形找同 / 轨迹描线 / 旋转摆正 / 字符输入）：服务端纯 Node 内置模块，前端零依赖 ES Module",
     "engines": {
         "node": ">=22.5.0"
     },

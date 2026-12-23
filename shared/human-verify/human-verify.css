@@ -445,6 +445,264 @@
     font-variant-numeric: tabular-nums;
 }
 
+/* ———— shape 图形找同 ———— */
+
+.hv-shape {
+    display: grid;
+    grid-template-columns: 92px 1fr;
+    gap: 10px;
+    align-items: stretch;
+}
+
+.hv-shape-sample {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 7px;
+    border-radius: var(--hv-radius);
+    border: 1px solid rgba(255, 206, 202, 0.42);
+    background:
+        radial-gradient(120% 120% at 20% 0%, rgba(255, 206, 202, 0.14), transparent 60%),
+        var(--hv-sunken);
+}
+
+.hv-shape-sample svg,
+.hv-shape-option svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    pointer-events: none;
+}
+
+.hv-shape-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(58px, 1fr));
+    gap: 8px;
+}
+
+.hv-shape-option {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    padding: 7px;
+    border-radius: var(--hv-radius);
+    border: 1px solid var(--hv-line);
+    background: rgba(255, 255, 255, 0.03);
+    color: inherit;
+    transition: border-color 0.18s, background 0.18s, transform 0.12s;
+}
+
+.hv-shape-option:hover:not(:disabled) {
+    border-color: var(--hv-line-strong);
+    background: rgba(255, 255, 255, 0.07);
+    transform: translateY(-1px);
+}
+
+.hv-shape-option:focus-visible {
+    outline: none;
+    border-color: rgba(255, 206, 202, 0.6);
+    box-shadow: 0 0 0 3px rgba(255, 206, 202, 0.16);
+}
+
+.hv-shape-option.is-picked {
+    border-color: var(--hv-accent);
+    background: rgba(255, 206, 202, 0.14);
+}
+
+.hv-shape-option:disabled {
+    cursor: default;
+    opacity: 0.7;
+}
+
+.hv-shape-option.is-picked:disabled {
+    opacity: 1;
+}
+
+/* ———— trace 轨迹描线 ———— */
+
+.hv-trace {
+    touch-action: none;
+    cursor: crosshair;
+}
+
+.hv-trace.is-drawing {
+    cursor: grabbing;
+}
+
+.hv-canvas .hv-trace-ink {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    overflow: visible;
+}
+
+.hv-trace-line {
+    fill: none;
+    stroke: #ffceca;
+    stroke-width: 7;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    opacity: 0.92;
+    filter: drop-shadow(0 0 4px rgba(255, 206, 202, 0.45));
+}
+
+.hv-trace-hint {
+    margin: 7px 2px 0;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--hv-muted);
+    transition: color 0.2s;
+}
+
+.hv-trace-hint.is-warn {
+    color: #ffdbe3;
+}
+
+/* ———— rotate 旋转摆正 ———— */
+
+.hv-rotate {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 4px 0 2px;
+}
+
+.hv-rotate-stage {
+    position: relative;
+    width: 190px;
+    max-width: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 50%;
+    border: 1px solid var(--hv-line-strong);
+    background:
+        radial-gradient(120% 120% at 50% 0%, rgba(255, 206, 202, 0.12), transparent 55%),
+        var(--hv-sunken);
+    overflow: hidden;
+    cursor: grab;
+    touch-action: none;
+    outline: none;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+
+.hv-rotate-stage:focus-visible {
+    outline: none;
+    border-color: rgba(255, 206, 202, 0.6);
+    box-shadow: 0 0 0 3px rgba(255, 206, 202, 0.2), 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+
+.hv-rotate-stage.is-dragging {
+    cursor: grabbing;
+    border-color: rgba(255, 206, 202, 0.55);
+}
+
+.hv-rotate-img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    pointer-events: none;
+    -webkit-user-drag: none;
+    user-select: none;
+    will-change: transform;
+}
+
+.hv-rotate-hint {
+    margin-top: 8px;
+    max-width: 34ch;
+    text-align: center;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--hv-muted);
+}
+
+/* ———— input 字符输入 ———— */
+
+.hv-input {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 0 2px;
+}
+
+.hv-input-img {
+    display: block;
+    width: 240px;
+    max-width: 100%;
+    height: auto;
+    border-radius: 10px;
+    border: 1px solid var(--hv-line-strong);
+    background: var(--hv-sunken);
+    pointer-events: none;
+    -webkit-user-drag: none;
+    user-select: none;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+}
+
+.hv-input-row {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    max-width: 260px;
+}
+
+.hv-input-field {
+    flex: 1;
+    min-width: 0;
+    height: 38px;
+    padding: 0 12px;
+    border-radius: 9px;
+    border: 1px solid var(--hv-line-strong);
+    background: var(--hv-sunken);
+    color: inherit;
+    font-size: 16px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: 0.18em;
+    text-align: center;
+    outline: none;
+}
+
+.hv-input-field::placeholder {
+    color: var(--hv-muted);
+    font-size: 13px;
+    letter-spacing: 0;
+}
+
+.hv-input-field:focus-visible {
+    outline: none;
+    border-color: rgba(255, 206, 202, 0.6);
+    box-shadow: 0 0 0 3px rgba(255, 206, 202, 0.2);
+}
+
+.hv-input-submit {
+    height: 38px;
+    padding: 0 14px;
+    border-radius: 9px;
+    border: 1px solid var(--hv-line-strong);
+    background: rgba(255, 206, 202, 0.16);
+    color: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    transition: background 0.15s;
+}
+
+.hv-input-submit:hover {
+    background: rgba(255, 206, 202, 0.28);
+}
+
+.hv-input-hint {
+    max-width: 36ch;
+    text-align: center;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--hv-muted);
+}
+
 /* ———— 动画 ———— */
 
 .hv-root.is-nudge {

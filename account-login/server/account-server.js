@@ -126,13 +126,13 @@ const ADMIN_BOOTSTRAP_KEY = process.env.ADMIN_BOOTSTRAP_KEY || ''
 // 登录 / 注册前先过一道人机验证（点选文字 / 滑动拼图 / 工作量证明），通过后拿
 // 一次性通行证 verifyToken，提交登录 / 注册时带上，服务端核销后才继续。
 //   HUMAN_VERIFY=off                     关闭校验（本地调试 / 自动化测试用）
-//   HUMAN_VERIFY_TYPES=click,slider,pow  出题类型（默认 click,slider；pow 是无感工作量证明）
+//   HUMAN_VERIFY_TYPES=click,slider,pow,shape,trace,rotate,input  出题类型（默认 click,slider；pow 是无感工作量证明）
 //   HUMAN_VERIFY_TEST_MODE=1             测试模式：答案随题目下发（仅限自动化测试，线上切勿开启）
 const HUMAN_VERIFY_REQUIRED = process.env.HUMAN_VERIFY !== 'off'
 const HUMAN_VERIFY_TYPES = String(process.env.HUMAN_VERIFY_TYPES || 'click,slider')
     .split(',')
     .map((type) => type.trim().toLowerCase())
-    .filter((type) => [ 'click', 'slider', 'pow' ].includes(type))
+    .filter((type) => [ 'click', 'slider', 'pow', 'shape', 'trace', 'rotate', 'input' ].includes(type))
 const humanVerify = createHumanVerify({
     types: HUMAN_VERIFY_TYPES.length ? HUMAN_VERIFY_TYPES : [ 'click', 'slider' ],
     debugAnswers: process.env.HUMAN_VERIFY_TEST_MODE === '1'
@@ -985,7 +985,7 @@ async function apiVerifyChallenge(request, response)
     const result = humanVerify.issueChallenge({ action, ip: clientIp(request) })
 
     if(!result.ok)
-        return sendJson(response, 429, { error: result.error || 'rate' })
+        return sendJson(response, 429, { error: result.error || 'rate', retryAfter: result.retryAfter })
 
     sendJson(response, 200, { ok: true, challenge: result.challenge })
 }
