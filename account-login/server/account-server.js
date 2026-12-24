@@ -21,13 +21,13 @@
 //   GET  /api/ping                                       -> { ok, service }（登录界面的状态灯用）
 //   POST /api/progress   Header: Bearer + { progress }    -> { ok }
 // 积分（账号就是积分账户，仅登录后可用）：
-//   GET  /api/points                     Header: Bearer  -> { ok, user, balance, ledger }
+//   GET  /api/points[?leaderboard=1]     Header: Bearer  -> { ok, user, balance, ledger [, leaderboard] }
 //   GET  /api/points/leaderboard         Header: Bearer  -> { ok, players, count, me }
 //   POST /api/points/transfer            { to, amount }  -> { ok, amount, balance, peer }
 //   POST /api/points/mint                { to?, amount } -> { ok, amount, balance, target }（仅管理员）
 //   GET  /api/accounts?q=                Header: Bearer  -> { ok, accounts }（仅管理员）
 // 错误码用名字回给前端（不暴露细节）：username / password / weakPassword / sameAsUsername /
-//   registered / notRegistered / wrongPassword / locked / ip / auth / server
+//   registered / notRegistered / wrongPassword / ip / auth / server
 
 import http from 'node:http'
 import https from 'node:https'
@@ -102,6 +102,11 @@ const ADMIN_USERNAMES = new Set(
 const MAX_POINTS = 1000000
 const LEDGER_LIMIT = 100
 
+// 管理员积分保底：余额低于 ADMIN_POINTS_FLOOR 时就自动补 ADMIN_POINTS_TOPUP 分，
+// 免得管理员把分转光之后没法再给玩家加分
+const ADMIN_POINTS_FLOOR = 1000
+const ADMIN_POINTS_TOPUP = 10000
+
 // 多人服务（喇叭）：账号服务才是余额权威，改完账后只通知它广播「积分变了」。
 // 通知失败绝不影响已经提交的交易。
 const MULTIPLAYER_INTERNAL_URL = process.env.MULTIPLAYER_INTERNAL_URL || 'http://localhost:3200'
@@ -154,12 +159,27 @@ const PASSWORD_MAX = 128
 // 一是挡批量注册，二是挡"拿注册接口反复试探某个密码有没有人用过"。
 // 定得松一点：公司或学校共用出口 IP，同一条网线上可能有好几个人在注册。
 const REGISTER_IP_HOURLY_LIMIT = 30
-// 同一个用户名连续输错几次密码就暂时锁住（挡在线爆破）
-const LOGIN_MAX_FAILS = 10
-const LOGIN_FAIL_WINDOW = 15 * 60 * 1000
+
+// 登录失败怎么处理（这里刻意「只拖慢、不封号」）：
+// 旧逻辑是「同一个用户名连错 10 次，锁这个账号 15 分钟」，锁的是账号本身 ——
+// 任何人拿脚本对着别人的用户名狂输错密码，就能把那个号锁死；换个用户名接着打，
+// 全服的人都会被自己的号挡在门外，而且他不停手就永远解不开。
+// 现在拆成两条互不牵连的限制：
+//   1. 某个用户名连续失败 → 下一次尝试多等一会儿（150ms 起，最多 1.5 秒）。
+//      只是拖慢脚本，密码对的请求最终照样放行，不存在「锁死」这个状态。
+//   2. 某个来源 IP 一分钟内失败太多次 → 只让这个 IP 的「失败请求」歇一分钟。
+//      账号本身不受影响，别的 IP 也不受影响，受害者用正确密码随时能进。
+const LOGIN_SLOWDOWN_WINDOW = 15 * 60 * 1000
+const LOGIN_SLOWDOWN_STEP = 150
+const LOGIN_SLOWDOWN_MAX = 1500
+const LOGIN_IP_FAIL_MAX = 60
+const LOGIN_IP_FAIL_WINDOW = 60 * 1000
 
 // 存档放在同目录的 data.db，跟代码分开，删代码不会顺手删掉账号。
-const DB_FILE = path.join(currentDirectory, 'data.db')
+// ACCOUNT_DB_FILE 只给测试用，指向临时库，避免污染真实账号数据。
+const DB_FILE = process.env.ACCOUNT_DB_FILE
+    ? path.resolve(process.env.ACCOUNT_DB_FILE)
+    : path.join(currentDirectory, 'data.db')
 
 function addMissingColumns()
 {
@@ -227,6 +247,7 @@ try
 
         CREATE INDEX IF NOT EXISTS sessions_username ON sessions (username);
         CREATE INDEX IF NOT EXISTS point_ledger_at ON point_ledger (at);
+        CREATE INDEX IF NOT EXISTS wallets_balance ON wallets (balance);
     `)
 
     addMissingColumns()
@@ -263,6 +284,52 @@ function getBalance(username)
     const row = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(username)
 
     return row ? Math.max(0, row.balance) : 0
+}
+
+// 管理员保底积分：管理员余额低于 ADMIN_POINTS_FLOOR 时自动加 ADMIN_POINTS_TOPUP，
+// 加完照样记一笔流水（from 记为 system），方便事后对账。
+// 每次带 token 的请求都会顺手检查一次，所以把分转光之后下次刷新就会自动补上。
+function grantAdminPointFloor(username, role)
+{
+    if(!db || role !== 'admin')
+        return
+
+    try
+    {
+        const topped = withTransaction(() =>
+        {
+            ensureWallet(username)
+
+            const row = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(username)
+            const balance = Math.max(0, row ? row.balance : 0)
+
+            if(balance >= ADMIN_POINTS_FLOOR)
+                return 0
+
+            const next = balance + ADMIN_POINTS_TOPUP
+            const now = Date.now()
+
+            db.prepare('UPDATE wallets SET balance = ?, updated_at = ? WHERE username = ?')
+                .run(next, now, username)
+            db.prepare(`
+                INSERT INTO point_ledger (at, kind, from_username, to_username, amount, balance_after)
+                VALUES (?, 'mint', 'system', ?, ?, ?)
+            `).run(now, username, ADMIN_POINTS_TOPUP, next)
+
+            return ADMIN_POINTS_TOPUP
+        })
+
+        if(topped)
+        {
+            notifyMultiplayer([ username ])
+            console.log(`🎁 [admin] ${username} 余额低于 ${ADMIN_POINTS_FLOOR}，自动补 ${topped} 分`)
+        }
+    }
+    catch(error)
+    {
+        // 保底补分失败不能影响原本的接口（登录、查余额等照常返回）
+        console.error('管理员保底积分发放失败：', error)
+    }
 }
 
 // .env 里配成管理员的账号，登录 / 注册时自动写进 role，永久有效
@@ -405,7 +472,9 @@ function sameHash(left, right)
 // 没有盐的哈希等于给了别人一张对照表：数据库一旦泄露，弱密码会被立刻反查出来。
 // 所以这里掺一把只存在服务器上的密钥（pepper）：光拿到数据库算不出任何东西，
 // 必须连这把密钥一起偷走才行。密钥单独存文件，不进代码、不进 git。
-const PEPPER_FILE = path.join(currentDirectory, 'password-pepper.txt')
+const PEPPER_FILE = process.env.ACCOUNT_PEPPER_FILE
+    ? path.resolve(process.env.ACCOUNT_PEPPER_FILE)
+    : path.join(currentDirectory, 'password-pepper.txt')
 
 function loadPepper()
 {
@@ -530,11 +599,18 @@ function registerCountFromIp(ip, now)
 
 function allowRegisterFromIp(ip)
 {
+    // 认不出来源 IP（反代没传头）就不按 IP 限，否则会把所有人算成同一个 IP
+    if(!ip)
+        return true
+
     return registerCountFromIp(ip, Date.now()) < REGISTER_IP_HOURLY_LIMIT
 }
 
 function recordRegisterFromIp(ip)
 {
+    if(!ip)
+        return
+
     const now = Date.now()
     const list = (registerIpLog.get(ip) || []).filter((time) => now - time < 60 * 60 * 1000)
 
@@ -542,34 +618,79 @@ function recordRegisterFromIp(ip)
     registerIpLog.set(ip, list)
 }
 
-// 同一个用户名连续输错密码就暂时锁住，挡在线爆破。存在内存里，重启就清空。
+// 登录限流状态，都只在内存里，重启就清空（也让之前被打出来的封锁立刻失效）：
+//   loginFails   —— 用户名 -> 最近失败的时间点，只用来算「这次要多等多久」，不构成封禁
+//   loginIpFails —— 来源 IP -> 最近失败的时间点，只用来挡同一台机器的高频爆破
 const loginFails = new Map()
+const loginIpFails = new Map()
 
-function isLoginLocked(key)
+function pruneTimes(list, now, window)
 {
-    const record = loginFails.get(key)
-
-    if(!record)
-        return false
-
-    if(Date.now() > record.until)
-    {
-        loginFails.delete(key)
-        return false
-    }
-
-    return record.count >= LOGIN_MAX_FAILS
+    return (list || []).filter((time) => now - time < window)
 }
 
-function recordLoginFail(key)
+// 取真实客户端 IP。只有连接来自本机（nginx 转发）时才信任代理头，
+// 否则客户端自己伪造 X-Real-IP 就能绕过所有限流。
+// 取不到就返回空串：调用方据此跳过 IP 维度的限制，绝不能退化成「所有人算一个 IP」——
+// 那样一台机器打爆配额，就把全服又挡在门外了。
+function getClientIp(request)
+{
+    const socketIp = request.socket.remoteAddress || ''
+    const isLocal = socketIp === '127.0.0.1' || socketIp === '::1' || socketIp === '::ffff:127.0.0.1'
+
+    if(!isLocal)
+        return socketIp
+
+    const real = String(request.headers['x-real-ip'] || '').trim()
+
+    if(real)
+        return real
+
+    const forwarded = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim()
+
+    return forwarded
+}
+
+// 这个用户名最近失败了几次（只决定本次登录要等多久）
+function loginFailDelay(key)
 {
     const now = Date.now()
-    const record = loginFails.get(key)
+    const list = pruneTimes(loginFails.get(key), now, LOGIN_SLOWDOWN_WINDOW)
 
-    if(!record || now > record.until)
-        loginFails.set(key, { count: 1, until: now + LOGIN_FAIL_WINDOW })
+    if(list.length)
+        loginFails.set(key, list)
     else
-        record.count++
+        loginFails.delete(key)
+
+    return Math.min(list.length * LOGIN_SLOWDOWN_STEP, LOGIN_SLOWDOWN_MAX)
+}
+
+function recordLoginFail(key, ip)
+{
+    const now = Date.now()
+
+    loginFails.set(key, [ ...pruneTimes(loginFails.get(key), now, LOGIN_SLOWDOWN_WINDOW), now ])
+
+    if(ip)
+        loginIpFails.set(ip, [ ...pruneTimes(loginIpFails.get(ip), now, LOGIN_IP_FAIL_WINDOW), now ])
+}
+
+// 这个 IP 是不是正在高频试错。注意：只在「密码已经错了」之后才拿它做判断，
+// 所以拿着正确密码的人永远不会被它挡住。
+function isLoginIpFlooding(ip)
+{
+    if(!ip)
+        return false
+
+    const now = Date.now()
+    const list = pruneTimes(loginIpFails.get(ip), now, LOGIN_IP_FAIL_WINDOW)
+
+    if(list.length)
+        loginIpFails.set(ip, list)
+    else
+        loginIpFails.delete(ip)
+
+    return list.length >= LOGIN_IP_FAIL_MAX
 }
 
 function createSession(username)
@@ -606,7 +727,12 @@ function getAccountByToken(token)
     // 打开 session 时顺手补钱包 / 提升管理员，老账号也能直接用
     ensureWallet(row.username)
 
-    return { username: row.username, nickname: row.nickname, role: syncRole(row.username, row.role) }
+    const role = syncRole(row.username, row.role)
+
+    // 管理员余额低于保底线就自动补分（普通玩家什么都不做）
+    grantAdminPointFloor(row.username, role)
+
+    return { username: row.username, nickname: row.nickname, role }
 }
 
 function getAccountFromRequest(request)
@@ -639,7 +765,9 @@ async function apiRegister(request, response)
     if(!db)
         return sendJson(response, 503, { error: 'server' })
 
-    const ip = request.socket.remoteAddress || 'unknown'
+    // 走 nginx 时 socket 全是 127.0.0.1，必须取真实客户端 IP，
+    // 否则所有人共用一个注册配额（30 次/小时等于全服共享）
+    const ip = getClientIp(request)
 
     if(!allowRegisterFromIp(ip))
         return sendJson(response, 429, { error: 'ip' })
@@ -683,6 +811,9 @@ async function apiRegister(request, response)
 
         // 账号就是积分账户：新账号 0 分起步
         ensureWallet(key)
+
+        // 管理员新号余额为 0，低于保底线，这里直接补上
+        grantAdminPointFloor(key, role)
     }
     catch
     {
@@ -721,9 +852,13 @@ async function apiLogin(request, response)
         return sendJson(response, 400, { error: 'password' })
 
     const key = usernameKey(username)
+    const clientIp = getClientIp(request)
 
-    if(isLoginLocked(key))
-        return sendJson(response, 429, { error: 'locked' })
+    // 只拖慢，不封锁：失败过几次就多等几百毫秒，密码正确照样能进
+    const failDelay = loginFailDelay(key)
+
+    if(failDelay > 0)
+        await new Promise((resolve) => setTimeout(resolve, failDelay))
 
     const user = db.prepare('SELECT username, display, password_hash, salt, role FROM users WHERE username = ?').get(key)
 
@@ -734,16 +869,26 @@ async function apiLogin(request, response)
 
     if(!sameHash(passwordHash, user.password_hash))
     {
-        recordLoginFail(key)
+        recordLoginFail(key, clientIp)
+
+        // 同一个 IP 一分钟内错太多次：只让这个 IP 的失败请求歇一分钟。
+        // 判断放在密码校验之后，所以正确密码永远不会走到这里。
+        if(isLoginIpFlooding(clientIp))
+            return sendJson(response, 429, { error: 'ip' })
+
         return sendJson(response, 401, { error: 'wrongPassword' })
     }
 
+    // 登录成功就清掉这个用户的失败记录
     loginFails.delete(key)
 
     const token = createSession(key)
     const role = syncRole(key, user.role)
 
     ensureWallet(key)
+
+    // 管理员余额低于保底线就自动补分（普通玩家什么都不做）
+    grantAdminPointFloor(key, role)
 
     console.log(`👤 登录：${user.display}${role === 'admin' ? '（管理员）' : ''}`)
 
@@ -820,10 +965,10 @@ function resolveAccount(value)
     if(!username)
         return null
 
-    const row = db.prepare('SELECT username, display FROM users WHERE username = ?')
+    const row = db.prepare('SELECT username, display, role FROM users WHERE username = ?')
         .get(usernameKey(username))
 
-    return row ? { username: row.username, name: row.display } : null
+    return row ? { username: row.username, name: row.display, role: row.role || 'player' } : null
 }
 
 function readLedger(limit = LEDGER_LIMIT)
@@ -846,19 +991,42 @@ function readLedger(limit = LEDGER_LIMIT)
     }))
 }
 
-function readLeaderboard()
+function readLeaderboard(limit = 50)
 {
     return db.prepare(`
-        SELECT u.username, u.display, w.balance
+        SELECT u.username, u.display, u.role AS role, w.balance
         FROM users u JOIN wallets w ON w.username = u.username
         ORDER BY w.balance DESC, u.created_at ASC
-        LIMIT 100
-    `).all().map((row, index) => ({
+        LIMIT ?
+    `).all(limit).map((row, index) => ({
         rank: index + 1,
         username: row.username,
         name: row.display,
+        role: row.role || 'player',
         balance: Math.max(0, row.balance),
     }))
+}
+
+// 自己的名次与总人数：不依赖前 N 名列表，100 名开外也能显示正确排名
+function readRank(username, balance)
+{
+    // 与 readLeaderboard 的排序保持一致：余额高的在前，同分按注册时间早的在前
+    const total = db.prepare(`
+        SELECT COUNT(*) AS count
+        FROM users u JOIN wallets w ON w.username = u.username
+    `).get()
+
+    const above = db.prepare(`
+        SELECT COUNT(*) AS count
+        FROM users u JOIN wallets w ON w.username = u.username
+        WHERE w.balance > ?
+           OR (w.balance = ? AND u.created_at < (SELECT created_at FROM users WHERE username = ?))
+    `).get(balance, balance, username)
+
+    return {
+        rank: Number(above ? above.count : 0) + 1,
+        count: Number(total ? total.count : 0),
+    }
 }
 
 // 积分改动必须整笔成功或整笔作废，余额和流水不能各写一半
@@ -888,6 +1056,7 @@ function withTransaction(callback)
 }
 
 // GET /api/points：自己的余额 / 管理员身份 / 最近公共流水
+// ?leaderboard=1 时把总榜一起带回来，客户端轮询只发一个请求就够
 async function apiPoints(request, response)
 {
     if(!db)
@@ -898,12 +1067,59 @@ async function apiPoints(request, response)
     if(!account)
         return
 
-    sendJson(response, 200, {
+    let params
+
+    try
+    {
+        params = new URL(request.url, 'http://localhost').searchParams
+    }
+    catch
+    {
+        params = new URLSearchParams()
+    }
+
+    // brief：面板关着时的轻量轮询，只回余额 + 自己的名次，不拉流水和总榜
+    const brief = params.get('brief') === '1'
+    const withLeaderboard = params.get('leaderboard') === '1'
+    const balance = getBalance(account.username)
+    const payload = {
         ok: true,
         user: account,
-        balance: getBalance(account.username),
-        ledger: readLedger(),
-    })
+        balance,
+    }
+
+    if(brief)
+    {
+        const rank = readRank(account.username, balance)
+
+        payload.rank = rank.rank
+        payload.count = rank.count
+    }
+    else
+    {
+        payload.ledger = readLedger()
+
+        if(withLeaderboard)
+        {
+            const players = readLeaderboard()
+            const rank = readRank(account.username, balance)
+            const me = players.find((player) => player.username === account.username) || {
+                rank: rank.rank,
+                username: account.username,
+                name: account.nickname || account.username,
+                role: account.role || 'player',
+                balance,
+            }
+
+            payload.leaderboard = {
+                players,
+                count: rank.count,
+                me,
+            }
+        }
+    }
+
+    sendJson(response, 200, payload)
 }
 
 // GET /api/points/leaderboard：全部账号的总榜（含离线账号）
@@ -918,12 +1134,19 @@ async function apiPointsLeaderboard(request, response)
         return
 
     const players = readLeaderboard()
-    const mine = players.find((player) => player.username === account.username) || null
+    const balance = getBalance(account.username)
+    const rank = readRank(account.username, balance)
+    const mine = players.find((player) => player.username === account.username) || {
+        rank: rank.rank,
+        username: account.username,
+        name: account.nickname || account.username,
+        balance,
+    }
 
     sendJson(response, 200, {
         ok: true,
         players,
-        count: players.length,
+        count: rank.count,
         me: mine,
     })
 }
@@ -1297,9 +1520,13 @@ setInterval(() =>
 
         db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now)
 
-        for(const [ key, record ] of loginFails)
-            if(now > record.until)
+        for(const [ key, list ] of loginFails)
+            if(!pruneTimes(list, now, LOGIN_SLOWDOWN_WINDOW).length)
                 loginFails.delete(key)
+
+        for(const [ ip, list ] of loginIpFails)
+            if(!pruneTimes(list, now, LOGIN_IP_FAIL_WINDOW).length)
+                loginIpFails.delete(ip)
 
         for(const [ ip, list ] of registerIpLog)
         {
