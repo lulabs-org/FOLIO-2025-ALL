@@ -1197,6 +1197,161 @@
         letter-spacing 0.4px
         text-align center
 
+// ---- Chat 页（公共频道 + @私聊）----
+.points-ui
+    .points-dot
+        position absolute
+        top 6px
+        right 8px
+        min-width 16px
+        height 16px
+        padding 0 4px
+        display flex
+        align-items center
+        justify-content center
+        border-radius 999px
+        background #e5484d
+        color #fff
+        font-size 10px
+        font-weight 800
+        line-height 1
+        box-shadow 0 0 0 2px var(--surface)
+
+        &[hidden]
+            display none
+
+    .chat
+        display flex
+        flex-direction column
+        gap 10px
+        height 320px
+
+    .chat-log
+        flex 1
+        overflow-y auto
+        display flex
+        flex-direction column
+        gap 12px
+        padding 10px
+        border-radius 10px
+        background #ececec
+
+    .chat-empty
+        margin auto
+        color #999
+        font-size 12px
+
+    // 微信风：别人的消息靠左（白气泡），自己的靠右（绿气泡）
+    .chat-item
+        display flex
+        gap 8px
+        align-items flex-start
+
+        &.is-mine
+            flex-direction row-reverse
+
+        &.is-system
+            justify-content center
+            margin 2px 0
+
+    .chat-avatar
+        flex 0 0 auto
+        width 30px
+        height 30px
+        display flex
+        align-items center
+        justify-content center
+        border-radius 5px
+        background #d9d9d9
+        color #444
+        font-size 12px
+        font-weight 700
+        text-transform uppercase
+
+    .chat-body
+        display flex
+        flex-direction column
+        gap 4px
+        max-width 74%
+        min-width 0
+
+    .chat-meta
+        display flex
+        align-items center
+        gap 6px
+        font-size 10px
+        color #999
+
+    .chat-item.is-mine .chat-meta
+        flex-direction row-reverse
+
+    .chat-name
+        color #666
+        font-weight 700
+
+    .chat-target
+        color #576b95
+
+    .chat-time
+        font-variant-numeric tabular-nums
+
+    .chat-text
+        padding 8px 10px
+        border-radius 6px
+        background #fff
+        color #222
+        font-size 12px
+        line-height 1.55
+        word-break break-word
+        box-shadow 0 1px 1px rgba(0, 0, 0, 0.06)
+
+    .chat-item.is-mine .chat-text
+        background #95ec69
+
+    .chat-system
+        margin 0 auto
+        padding 2px 8px
+        border-radius 4px
+        background rgba(0, 0, 0, 0.05)
+        color #999
+        font-size 10px
+
+    .chat-form
+        display flex
+        gap 6px
+
+        input
+            flex 1
+            min-width 0
+            padding 8px 10px
+            border-radius 9px
+            border 1px solid var(--border)
+            background var(--surface-2)
+            color var(--text)
+            font inherit
+            font-size 12px
+            outline none
+
+        button
+            padding 0 16px
+            border-radius 9px
+            border 1px solid var(--border)
+            background var(--surface-2)
+            color var(--text)
+            font inherit
+            font-size 12px
+            cursor pointer
+
+            &:disabled
+                opacity 0.5
+                cursor default
+
+    .chat-note
+        margin 0
+        font-size 10px
+        color var(--muted)
+        text-align center
+
 // ---- 动画 ----
 
 @keyframes points-float

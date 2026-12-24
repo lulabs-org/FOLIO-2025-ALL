@@ -260,6 +260,30 @@ try
         CREATE INDEX IF NOT EXISTS sessions_username ON sessions (username);
         CREATE INDEX IF NOT EXISTS point_ledger_at ON point_ledger (at);
         CREATE INDEX IF NOT EXISTS wallets_balance ON wallets (balance);
+
+        -- 聊天：to_username 为空字符串是公共频道，否则是一对一私聊
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            at            INTEGER NOT NULL,
+            from_username TEXT NOT NULL,
+            to_username   TEXT NOT NULL DEFAULT '',
+            body          TEXT NOT NULL
+        );
+
+        -- 每个人读到哪条了，未读红点靠它算
+        CREATE TABLE IF NOT EXISTS chat_reads (
+            username TEXT PRIMARY KEY,
+            last_id  INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS chat_messages_to ON chat_messages (to_username, id);
+        CREATE INDEX IF NOT EXISTS chat_messages_from ON chat_messages (from_username, id);
+
+        -- 系统播报去重：同一件事在时间窗内只播一次（成就、升段、上下线）
+        CREATE TABLE IF NOT EXISTS chat_system_marks (
+            key TEXT PRIMARY KEY,
+            at  INTEGER NOT NULL
+        );
     `)
 
     addMissingColumns()
@@ -954,6 +978,266 @@ async function apiSaveProgress(request, response)
     sendJson(response, 200, { ok: true })
 }
 
+// ———— 聊天：公共频道 + @私聊 ————
+
+const CHAT_BODY_MAX = 200
+const CHAT_PAGE = 50
+
+// 只返回「这个人看得到」的消息：公共频道 + 自己收发的私聊
+function readChatMessages(username, sinceId, limit = CHAT_PAGE)
+{
+    return db.prepare(`
+        SELECT m.id, m.at, m.from_username, m.to_username, m.body,
+               f.display AS from_display, t.display AS to_display
+        FROM chat_messages m
+        LEFT JOIN users f ON f.username = m.from_username
+        LEFT JOIN users t ON t.username = m.to_username
+        WHERE m.id > ?
+          AND (m.to_username = '' OR m.from_username = ? OR m.to_username = ?)
+        ORDER BY m.id ASC
+        LIMIT ?
+    `).all(sinceId, username, username, limit)
+}
+
+function markChatRead(username, id)
+{
+    db.prepare(`
+        INSERT INTO chat_reads (username, last_id) VALUES (?, ?)
+        ON CONFLICT(username) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)
+    `).run(username, id)
+}
+
+function serializeChatMessage(row, username)
+{
+    return {
+        id: row.id,
+        at: row.at,
+        body: row.body,
+        mine: row.from_username === username,
+        from: { username: row.from_username, name: row.from_display || row.from_username },
+        to: row.to_username ? { username: row.to_username, name: row.to_display || row.to_username } : null,
+    }
+}
+
+// GET /api/chat?since=<id>：增量拉消息，拉完顺手记为已读
+async function apiChatList(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    let since = 0
+
+    try
+    {
+        since = Math.max(0, Math.round(Number(new URL(request.url, 'http://localhost').searchParams.get('since')) || 0))
+    }
+    catch
+    {
+        since = 0
+    }
+
+    const rows = readChatMessages(account.username, since)
+    const messages = rows.map((row) => serializeChatMessage(row, account.username))
+
+    if(messages.length)
+        markChatRead(account.username, messages[messages.length - 1].id)
+
+    sendJson(response, 200, { ok: true, me: account.username, messages })
+}
+
+// POST /api/chat { body, to? }：to 为空就是公共频道，填了就是私聊
+async function apiChatSend(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const payload = await readJsonBody(request)
+    const text = String(payload && payload.body || '').replace(/[\r\n\t]+/g, ' ').trim()
+
+    if(!text || text.length > CHAT_BODY_MAX)
+        return sendJson(response, 400, { error: 'body' })
+
+    let to = ''
+    const rawTo = String(payload && payload.to || '').trim()
+
+    if(rawTo)
+    {
+        const target = resolveAccount(rawTo)
+
+        if(!target)
+            return sendJson(response, 404, { error: 'notRegistered' })
+
+        if(target.username === account.username)
+            return sendJson(response, 400, { error: 'self' })
+
+        to = target.username
+    }
+
+    const at = Date.now()
+    const info = db.prepare('INSERT INTO chat_messages (at, from_username, to_username, body) VALUES (?, ?, ?, ?)')
+        .run(at, account.username, to, text)
+
+    const id = Number(info.lastInsertRowid)
+    markChatRead(account.username, id)
+
+    console.log(`💬 ${account.nickname}${to ? ' → ' + to : '（公共）'}：${text.slice(0, 40)}`)
+
+    sendJson(response, 200, {
+        ok: true,
+        message: serializeChatMessage({ id, at, from_username: account.username, to_username: to, body: text, from_display: account.nickname, to_display: to }, account.username),
+    })
+}
+
+// GET /api/chat/unread：徽章红点的数字
+async function apiChatUnread(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const row = db.prepare('SELECT last_id FROM chat_reads WHERE username = ?').get(account.username)
+    const lastId = row ? row.last_id : 0
+    const total = db.prepare(`
+        SELECT COUNT(*) AS count FROM chat_messages
+        WHERE id > ? AND from_username != ? AND (to_username = '' OR to_username = ?)
+    `).get(lastId, account.username, account.username)
+
+    sendJson(response, 200, { ok: true, count: Number(total.count), lastId })
+}
+
+// POST /api/chat/read { id }：打开面板时把红点清掉
+async function apiChatRead(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const payload = await readJsonBody(request)
+    const id = Math.max(0, Math.round(Number(payload && payload.id) || 0))
+
+    if(id)
+        markChatRead(account.username, id)
+
+    sendJson(response, 200, { ok: true })
+}
+
+// ———— 系统播报（成就 / 升段 / 上下线）————
+
+const SYSTEM_ACCOUNT = '__system__'
+
+// 与 sources/Game/PointsConfig.js 的 TIERS 保持一致（后端不引前端模块，改阈值要两边一起动）
+const TIER_STEPS = [
+    { at: 0, name: 'Rookie' },
+    { at: 400, name: 'Rover' },
+    { at: 1500, name: 'Drifter' },
+    { at: 4500, name: 'Ace' },
+    { at: 12000, name: 'Legend' },
+    { at: 30000, name: 'Mythic' },
+]
+
+function tierNameOf(points)
+{
+    let name = TIER_STEPS[0].name
+
+    for(const step of TIER_STEPS)
+        if(points >= step.at)
+            name = step.name
+
+    return name
+}
+
+// 事件在窗口期内只放行一次，返回是否应该播
+function markSystemEvent(key, windowMs)
+{
+    const now = Date.now()
+    const row = db.prepare('SELECT at FROM chat_system_marks WHERE key = ?').get(key)
+
+    if(row && now - row.at < windowMs)
+        return false
+
+    db.prepare(`
+        INSERT INTO chat_system_marks (key, at) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET at = excluded.at
+    `).run(key, now)
+
+    return true
+}
+
+// POST /api/chat/system { kind: 'online' | 'offline' | 'tier' }
+// 只允许以自己的名义播报；落库时统一记成 __system__ 的公共消息，前端渲染成居中灰字
+async function apiChatSystem(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const payload = await readJsonBody(request)
+    const kind = String(payload && payload.kind || '')
+    const name = account.nickname
+    let text = ''
+
+    if(kind === 'online' || kind === 'offline')
+    {
+        if(!markSystemEvent(`${kind}:${account.username}`, 10 * 60 * 1000))
+            return sendJson(response, 200, { ok: true, skipped: true })
+
+        text = `${name} ${kind === 'online' ? '上线了' : '离开了'}`
+    }
+    else if(kind === 'tier')
+    {
+        const wallet = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(account.username)
+        const tier = tierNameOf(wallet ? Number(wallet.balance) : 0)
+
+        if(!markSystemEvent(`tier:${account.username}:${tier}`, 24 * 60 * 60 * 1000))
+            return sendJson(response, 200, { ok: true, skipped: true })
+
+        text = `${name} 达到了 ${tier}`
+    }
+    else
+    {
+        return sendJson(response, 400, { error: 'kind' })
+    }
+
+    const at = Date.now()
+    const info = db.prepare('INSERT INTO chat_messages (at, from_username, to_username, body) VALUES (?, ?, ?, ?)')
+        .run(at, SYSTEM_ACCOUNT, '', text)
+
+    sendJson(response, 200, {
+        ok: true,
+        message: serializeChatMessage({
+            id: Number(info.lastInsertRowid),
+            at,
+            from_username: SYSTEM_ACCOUNT,
+            to_username: '',
+            body: text,
+            from_display: null,
+            to_display: null,
+        }, account.username),
+    })
+}
+
 // ———— 积分（账号就是积分账户）————
 
 function requireAccount(request, response)
@@ -1494,6 +1778,21 @@ function handleRequest(request, response)
         return route(apiMe)(request, response)
 
     // 积分：账号就是积分账户，余额与流水都存在这个库里
+    if(request.method === 'GET' && pathname === '/api/chat')
+        return route(apiChatList)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/chat')
+        return route(apiChatSend)(request, response)
+
+    if(request.method === 'GET' && pathname === '/api/chat/unread')
+        return route(apiChatUnread)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/chat/read')
+        return route(apiChatRead)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/chat/system')
+        return route(apiChatSystem)(request, response)
+
     if(request.method === 'GET' && pathname === '/api/points')
         return route(apiPoints)(request, response)
 

@@ -239,6 +239,19 @@ function broadcastPointsUpdated(usernames, at)
             client.send(payload)
 }
 
+// 系统播报：把上下线交给账号服务写进 Chat（失败就算了，不影响联机）
+function reportSystem(token, kind)
+{
+    if(!token)
+        return
+
+    fetch(`${ACCOUNT_URL}/api/chat/system`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ kind }),
+    }).catch(() => {})
+}
+
 // 车身位姿：每个人只收到 200m 内其他人的车，人多时不会互相拖带宽
 function broadcastPoses()
 {
@@ -379,12 +392,15 @@ wss.on('connection', (socket) =>
                 poseRateStart: Date.now(),
                 poseRateCount: 0,
                 socket,
+                token: message.token,
                 updatedAt: Date.now(),
             }
 
             players.set(player.username, player)
             socket.__authenticated = true
             socket.__username = player.username
+
+            reportSystem(message.token, 'online')
 
             sendTo(socket, {
                 type: 'welcome',
@@ -466,6 +482,7 @@ wss.on('connection', (socket) =>
         if(player && players.get(player.username) === player)
         {
             players.delete(player.username)
+            reportSystem(player.token, 'offline')
             broadcast()
         }
     })
