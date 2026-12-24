@@ -1257,6 +1257,20 @@ export class Points
                     </div>
                     <div class="rule-value" data-i18n="points.rules.bugfixValue">+250</div>
                 </div>
+                <div class="rule-row">
+                    <div class="rule-info">
+                        <div class="rule-title" data-i18n="points.rules.teach">Teach your project</div>
+                        <div class="rule-hint" data-i18n="points.rules.teachHint">Teach classmates your project work or skills</div>
+                    </div>
+                    <div class="rule-value" data-i18n="points.rules.teachValue">+2000</div>
+                </div>
+                <div class="rule-row">
+                    <div class="rule-info">
+                        <div class="rule-title" data-i18n="points.rules.qa">Answer questions</div>
+                        <div class="rule-hint" data-i18n="points.rules.qaHint">Help classmates with their questions</div>
+                    </div>
+                    <div class="rule-value" data-i18n="points.rules.qaValue">+200 min</div>
+                </div>
             </div>
             <div class="rules-note" data-i18n="points.rules.note">Points are granted after review.</div>
         `
