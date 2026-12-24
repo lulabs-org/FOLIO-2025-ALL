@@ -1253,9 +1253,9 @@ export class Points
                 <div class="rule-row">
                     <div class="rule-info">
                         <div class="rule-title" data-i18n="points.rules.bugfix">Bug fix</div>
-                        <div class="rule-hint" data-i18n="points.rules.bugfixHint">From 250, depending on difficulty</div>
+                        <div class="rule-hint" data-i18n="points.rules.bugfixHint">From 600, depending on difficulty</div>
                     </div>
-                    <div class="rule-value" data-i18n="points.rules.bugfixValue">+250</div>
+                    <div class="rule-value" data-i18n="points.rules.bugfixValue">+600</div>
                 </div>
             </div>
             <div class="rules-note" data-i18n="points.rules.note">Points are granted after review.</div>
