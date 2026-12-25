@@ -184,12 +184,20 @@ export class Points
 
             <div class="points-panel js-points-panel" role="dialog" aria-modal="false" aria-labelledby="points-title">
                 <header class="points-head">
+                    <span class="profile-avatar js-profile-avatar" aria-hidden="true">P</span>
                     <div class="titles">
-                        <div class="title" id="points-title" data-i18n="points.title">Points</div>
+                        <div class="title-row">
+                            <span class="title js-profile-name" id="points-title">Player</span>
+                        </div>
                         <div class="sub js-points-sub">Rookie · 0 / 400</div>
+                    </div>
+                    <div class="profile-level" aria-hidden="true">
+                        <span class="profile-level-num js-profile-level">1</span>
+                        <span class="profile-level-label">LV</span>
                     </div>
                     <button class="points-close js-points-close" data-i18n-aria="points.close">&#215;</button>
                 </header>
+                <div class="profile-track" aria-hidden="true"><span class="profile-fill js-profile-fill"></span></div>
                 <nav class="points-tabs" role="tablist" aria-label="Points">
                     <button class="js-points-tab is-active" role="tab" aria-selected="true" aria-controls="points-pane-overview" id="points-tab-overview" tabindex="0" data-pane="overview" data-i18n="points.tab.overview">Overview</button>
                     <button class="js-points-tab" role="tab" aria-selected="false" aria-controls="points-pane-rankings" id="points-tab-rankings" tabindex="-1" data-pane="rankings" data-i18n="points.tab.rankings">Rankings</button>
@@ -221,6 +229,10 @@ export class Points
         this.floatElement = this.element.querySelector('.js-points-float')
         this.panelElement = this.element.querySelector('.js-points-panel')
         this.subElement = this.element.querySelector('.js-points-sub')
+        this.profileNameElement = this.element.querySelector('.js-profile-name')
+        this.profileAvatarElement = this.element.querySelector('.js-profile-avatar')
+        this.profileLevelElement = this.element.querySelector('.js-profile-level')
+        this.profileFillElement = this.element.querySelector('.js-profile-fill')
         this.bodyElement = this.element.querySelector('.js-points-body')
         this.tabElements = [ ...this.element.querySelectorAll('.js-points-tab') ]
         this.paneElements = [ ...this.element.querySelectorAll('.js-points-pane') ]
@@ -329,6 +341,7 @@ export class Points
         this.nickname = account.user.nickname || account.user.username
         this.isAdmin = account.user.role === 'admin'
         this.pointsReady = true
+        this.renderProfile()
 
         this.setNetwork()
         this.syncState()
@@ -496,6 +509,7 @@ export class Points
                 this.nickname = data.user.nickname
 
             this.isAdmin = data.user.role === 'admin'
+            this.renderProfile()
         }
 
         this.applyBalance(data.balance)
@@ -1092,6 +1106,11 @@ export class Points
             : `${this.state.balance.toLocaleString('en-US')} · ${I18n.t('points.maxTier')}`
 
         this.subElement.textContent = `${tierLabel(tier.name)} · ${nextText}`
+
+        // 面板头部：等级、档内进度、头像配色（名字与首字母交给 renderProfile）
+        this.profileLevelElement.textContent = index + 1
+        this.profileFillElement.style.width = `${(within * 100).toFixed(1)}%`
+        this.profileAvatarElement.style.setProperty('--tier-color', color)
     }
 
     renderHud()
@@ -1133,6 +1152,17 @@ export class Points
         {
             this.flowElement.classList.remove('is-visible')
         }, 4000)
+    }
+
+    // ---- 个人资料 ----
+
+    // 昵称与首字母头像（彩蛋播完也回到这里）
+    renderProfile()
+    {
+        const name = this.nickname || this.username || 'Player'
+
+        this.profileNameElement.textContent = name
+        this.profileAvatarElement.textContent = name.slice(0, 1).toUpperCase()
     }
 
     // ---- 面板 ----

@@ -1197,6 +1197,84 @@
         letter-spacing 0.4px
         text-align center
 
+// ---- 个人主页头部（徽章展开后的主页）----
+.points-ui
+    .points-head
+        align-items center
+        gap 12px
+
+        .profile-avatar
+            flex 0 0 64px
+            width 64px
+            height 64px
+            display flex
+            align-items center
+            justify-content center
+            border-radius 50%
+            overflow hidden
+            font-size 24px
+            font-weight 800
+            color #0b0e13
+            background var(--tier-color, #7cb342)
+            box-shadow 0 0 0 3px #ffffff10
+
+            img
+                display block
+                width 100%
+                height 100%
+                object-fit cover
+                user-select none
+
+        .titles
+            flex 1
+            min-width 0
+
+        .title-row
+            display flex
+            align-items center
+            gap 8px
+
+        .title
+            font-size 20px
+            font-weight 900
+            letter-spacing -0.3px
+            max-width 230px
+            overflow hidden
+            text-overflow ellipsis
+            white-space nowrap
+
+        .profile-level
+            display flex
+            flex-direction column
+            align-items center
+            line-height 1
+            padding 0 2px
+
+            .profile-level-num
+                font-size 20px
+                font-weight 900
+                color var(--tier-color, #7cb342)
+
+            .profile-level-label
+                font-size 9px
+                letter-spacing 1px
+                color var(--muted)
+
+    .profile-track
+        height 4px
+        margin 0 18px 2px
+        border-radius 999px
+        background var(--surface-2)
+        overflow hidden
+
+        .profile-fill
+            display block
+            height 100%
+            width 0
+            border-radius 999px
+            background var(--tier-color, #7cb342)
+            transition width 0.6s cubic-bezier(0.22, 1, 0.36, 1)
+
 // ---- 动画 ----
 
 @keyframes points-float
