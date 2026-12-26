@@ -146,9 +146,26 @@ function secretMatches(provided, expected)
     return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b)
 }
 
+// 账号视图：标记由服务端在登录 / 恢复会话时算好，前端不需要在构建时注入任何东西
+function getAccountView(account)
+{
+    const keyword = String(process.env.MISSILE_IMMUNE || process.env.VITE_MISSILE_IMMUNE || '').trim().toLowerCase()
+    const names = [ account.username, account.nickname ]
+
+    return {
+        ...account,
+        immune: keyword !== '' && names.some((name) => typeof name === 'string' && name.toLowerCase().includes(keyword))
+    }
+}
+
 // 积分转账 / 加分上限，挡一下明显离谱的数字（也避免余额溢出）
 const MAX_POINTS = 1000000
 const LEDGER_LIMIT = 100
+
+// 管理员积分保底：余额低于 ADMIN_POINTS_FLOOR 时就自动补 ADMIN_POINTS_TOPUP 分，
+// 免得管理员把分转光之后没法再给玩家加分
+const ADMIN_POINTS_FLOOR = 1000
+const ADMIN_POINTS_TOPUP = 10000
 
 // 多人服务（喇叭）：账号服务才是余额权威，改完账后只通知它广播「积分变了」。
 // 通知失败绝不影响已经提交的交易。
@@ -202,14 +219,27 @@ const PASSWORD_MAX = 128
 // 一是挡批量注册，二是挡"拿注册接口反复试探某个密码有没有人用过"。
 // 定得松一点：公司或学校共用出口 IP，同一条网线上可能有好几个人在注册。
 const REGISTER_IP_HOURLY_LIMIT = 30
-// 同一个用户名连续输错几次密码就暂时锁住（挡在线爆破）
-const LOGIN_MAX_FAILS = 5
-const LOGIN_FAIL_WINDOW = 15 * 60 * 1000
-const LOGIN_LOCK_TIME = 5 * 60 * 1000          // 触发后锁 5 分钟
-// 同一个 IP 连续登录失败太多也挡一下：防止换着用户名撞库，把别人的积分偷走
-const LOGIN_IP_MAX_FAILS = Math.max(1, Number(process.env.LOGIN_IP_MAX_FAILS) || 20)
-const LOGIN_IP_FAIL_WINDOW = 15 * 60 * 1000
-const IP_BLACKLIST_TIME = 60 * 60 * 1000       // IP 黑名单 1 小时后自动解除
+// 登录失败怎么处理（这里刻意「只拖慢、不封号」）：
+// 旧逻辑是「同一个用户名连错 N 次，锁这个账号一段时间」，锁的是账号本身 ——
+// 任何人拿脚本对着别人的用户名狂输错密码，就能把那个号锁死；换个用户名接着打，
+// 全服的人都会被自己的号挡在门外，而且他不停手就永远解不开。
+// 现在拆成两条互不牵连的限制：
+//   1. 某个用户名连续失败 → 下一次尝试多等一会儿（150ms 起，最多 1.5 秒）。
+//      只是拖慢脚本，密码对的请求最终照样放行，不存在「锁死」这个状态。
+//   2. 某个来源 IP 一分钟内失败太多次 → 只让这个 IP 的「失败请求」歇一分钟。
+//      账号本身不受影响，别的 IP 也不受影响，受害者用正确密码随时能进。
+const LOGIN_SLOWDOWN_WINDOW = 15 * 60 * 1000
+const LOGIN_SLOWDOWN_STEP = 150
+const LOGIN_SLOWDOWN_MAX = 1500
+const LOGIN_IP_FAIL_MAX = 60
+const LOGIN_IP_FAIL_WINDOW = 60 * 1000
+
+// 人机验证 2.0 额外加的：同一个 IP 反复失败累计到阈值就进黑名单（持久化），
+// 管理员能在积分面板里看到并手动解封；黑名单 1 小时后自动解除。
+const IP_BLACKLIST_MAX_FAILS = Math.max(1, Number(process.env.LOGIN_IP_MAX_FAILS) || 20)
+const IP_BLACKLIST_WINDOW = 15 * 60 * 1000
+const IP_BLACKLIST_TIME = 60 * 60 * 1000
+
 // 转账节流：给被盗 token 快速清空余额加一道阻力，也避免脚本刷流水
 const TRANSFER_MIN_INTERVAL = 1000
 const TRANSFER_WINDOW = 10 * 60 * 1000
@@ -350,6 +380,52 @@ function getBalance(username)
     const row = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(username)
 
     return row ? Math.max(0, row.balance) : 0
+}
+
+// 管理员保底积分：管理员余额低于 ADMIN_POINTS_FLOOR 时自动加 ADMIN_POINTS_TOPUP，
+// 加完照样记一笔流水（from 记为 system），方便事后对账。
+// 每次带 token 的请求都会顺手检查一次，所以把分转光之后下次刷新就会自动补上。
+function grantAdminPointFloor(username, role)
+{
+    if(!db || role !== 'admin')
+        return
+
+    try
+    {
+        const topped = withTransaction(() =>
+        {
+            ensureWallet(username)
+
+            const row = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(username)
+            const balance = Math.max(0, row ? row.balance : 0)
+
+            if(balance >= ADMIN_POINTS_FLOOR)
+                return 0
+
+            const next = balance + ADMIN_POINTS_TOPUP
+            const now = Date.now()
+
+            db.prepare('UPDATE wallets SET balance = ?, updated_at = ? WHERE username = ?')
+                .run(next, now, username)
+            db.prepare(`
+                INSERT INTO point_ledger (at, kind, from_username, to_username, amount, balance_after)
+                VALUES (?, 'mint', 'system', ?, ?, ?)
+            `).run(now, username, ADMIN_POINTS_TOPUP, next)
+
+            return ADMIN_POINTS_TOPUP
+        })
+
+        if(topped)
+        {
+            notifyMultiplayer([ username ])
+            console.log(`🎁 [admin] ${username} 余额低于 ${ADMIN_POINTS_FLOOR}，自动补 ${topped} 分`)
+        }
+    }
+    catch(error)
+    {
+        // 保底补分失败不能影响原本的接口（登录、查余额等照常返回）
+        console.error('管理员保底积分发放失败：', error)
+    }
 }
 
 // .env 里配成管理员的账号，登录 / 注册时自动写进 role，永久有效
@@ -706,11 +782,18 @@ function registerCountFromIp(ip, now)
 
 function allowRegisterFromIp(ip)
 {
+    // 认不出来源 IP（反代没传头）就不按 IP 限，否则会把所有人算成同一个 IP
+    if(!ip)
+        return true
+
     return registerCountFromIp(ip, Date.now()) < REGISTER_IP_HOURLY_LIMIT
 }
 
 function recordRegisterFromIp(ip)
 {
+    if(!ip)
+        return
+
     const now = Date.now()
     const list = (registerIpLog.get(ip) || []).filter((time) => now - time < 60 * 60 * 1000)
 
@@ -718,101 +801,92 @@ function recordRegisterFromIp(ip)
     registerIpLog.set(ip, list)
 }
 
-// 同一个用户名连续输错密码就暂时锁住，挡在线爆破。存在内存里，重启就清空。
+// 登录限流状态，都只在内存里，重启就清空（也让之前被打出来的封锁立刻失效）：
+//   loginFails   —— 用户名 -> 最近失败的时间点，只用来算「这次要多等多久」，不构成封禁
+//   loginIpFails —— 来源 IP -> 最近失败的时间点，只用来挡同一台机器的高频爆破
 const loginFails = new Map()
-
-function isLoginLocked(key)
-{
-    const record = loginFails.get(key)
-
-    if(!record)
-        return false
-
-    if(Date.now() > record.until)
-    {
-        loginFails.delete(key)
-        return false
-    }
-
-    return record.count >= LOGIN_MAX_FAILS
-}
-
-function recordLoginFail(key)
-{
-    const now = Date.now()
-    const record = loginFails.get(key)
-
-    if(!record || now > record.until)
-    {
-        loginFails.set(key, { count: 1, until: now + LOGIN_FAIL_WINDOW })
-    }
-    else
-    {
-        record.count++
-
-        // 达到阈值后从"统计窗口"切换成固定 5 分钟锁定
-        if(record.count >= LOGIN_MAX_FAILS)
-            record.until = now + LOGIN_LOCK_TIME
-    }
-}
-
-// 取真实客户端 IP：服务在 nginx 后面时 socket 都是 127.0.0.1，
-// 只有本机代理给的 X-Forwarded-For 才可信；直连时一律用 socket 地址，防止伪造。
-function clientIp(request)
-{
-    const socketIp = request.socket.remoteAddress || 'unknown'
-    const isLoopback = socketIp === '127.0.0.1' || socketIp === '::1' || socketIp === '::ffff:127.0.0.1'
-
-    if(isLoopback)
-    {
-        // nginx 用 $remote_addr 覆盖写入 X-Real-IP，不能被客户端伪造
-        const realIp = String(request.headers['x-real-ip'] || '').trim()
-
-        if(realIp)
-            return realIp
-
-        // 没有 X-Real-IP 时取 X-Forwarded-For 的最后一段（最后一跳是可信代理加的）
-        const forwarded = String(request.headers['x-forwarded-for'] || '')
-            .split(',')
-            .map((part) => part.trim())
-            .filter(Boolean)
-
-        if(forwarded.length > 0)
-            return forwarded[forwarded.length - 1]
-    }
-
-    return socketIp
-}
-
-// 同一个 IP 的登录失败时间戳，只记失败、不记成功
 const loginIpFails = new Map()
 
-function recentLoginIpFails(ip)
+function pruneTimes(list, now, window)
+{
+    return (list || []).filter((time) => now - time < window)
+}
+
+// 取真实客户端 IP。只有连接来自本机（nginx 转发）时才信任代理头，
+// 否则客户端自己伪造 X-Real-IP 就能绕过所有限流。
+// 取不到就返回空串：调用方据此跳过 IP 维度的限制，绝不能退化成「所有人算一个 IP」——
+// 那样一台机器打爆配额，就把全服又挡在门外了。
+function getClientIp(request)
+{
+    const socketIp = request.socket.remoteAddress || ''
+    const isLocal = socketIp === '127.0.0.1' || socketIp === '::1' || socketIp === '::ffff:127.0.0.1'
+
+    if(!isLocal)
+        return socketIp
+
+    const real = String(request.headers['x-real-ip'] || '').trim()
+
+    if(real)
+        return real
+
+    const forwarded = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim()
+
+    return forwarded
+}
+
+// 这个用户名最近失败了几次（只决定本次登录要等多久）
+function loginFailDelay(key)
 {
     const now = Date.now()
-    const list = (loginIpFails.get(ip) || []).filter((time) => now - time < LOGIN_IP_FAIL_WINDOW)
+    const list = pruneTimes(loginFails.get(key), now, LOGIN_SLOWDOWN_WINDOW)
+
+    if(list.length)
+        loginFails.set(key, list)
+    else
+        loginFails.delete(key)
+
+    return Math.min(list.length * LOGIN_SLOWDOWN_STEP, LOGIN_SLOWDOWN_MAX)
+}
+
+function recordLoginFail(key, ip)
+{
+    const now = Date.now()
+
+    loginFails.set(key, [ ...pruneTimes(loginFails.get(key), now, LOGIN_SLOWDOWN_WINDOW), now ])
+
+    if(ip)
+        recordLoginIpFail(ip)
+}
+
+// 这个 IP 是不是正在高频试错。注意：只在「密码已经错了」之后才拿它做判断，
+// 所以拿着正确密码的人永远不会被它挡住。
+function isLoginIpFlooding(ip)
+{
+    if(!ip)
+        return false
+
+    const now = Date.now()
+    const list = pruneTimes(loginIpFails.get(ip), now, LOGIN_IP_FAIL_WINDOW)
 
     if(list.length)
         loginIpFails.set(ip, list)
     else
         loginIpFails.delete(ip)
 
-    return list
+    return list.length >= LOGIN_IP_FAIL_MAX
 }
 
-function isLoginIpThrottled(ip)
-{
-    return isIpBlacklisted(ip) || recentLoginIpFails(ip).length >= LOGIN_IP_MAX_FAILS
-}
-
+// 记录一次来源 IP 的登录失败；同一 IP 反复失败会进黑名单（管理员可在积分面板解封）
 function recordLoginIpFail(ip)
 {
-    const list = recentLoginIpFails(ip)
-    list.push(Date.now())
+    if(!ip)
+        return
+
+    const now = Date.now()
+    const list = [ ...pruneTimes(loginIpFails.get(ip), now, IP_BLACKLIST_WINDOW), now ]
     loginIpFails.set(ip, list)
 
-    // 同一 IP 反复失败：写进黑名单，管理员能在积分面板里看到并手动解封
-    if(list.length >= LOGIN_IP_MAX_FAILS && !isIpBlacklisted(ip))
+    if(list.length >= IP_BLACKLIST_MAX_FAILS && !isIpBlacklisted(ip))
         blacklistIp(ip, list.length)
 }
 
@@ -945,7 +1019,12 @@ function getAccountByToken(token)
     // 打开 session 时顺手补钱包 / 提升管理员，老账号也能直接用
     ensureWallet(row.username)
 
-    return { username: row.username, nickname: row.nickname, role: syncRole(row.username, row.role) }
+    const role = syncRole(row.username, row.role)
+
+    // 管理员余额低于保底线就自动补分（普通玩家什么都不做）
+    grantAdminPointFloor(row.username, role)
+
+    return getAccountView({ username: row.username, nickname: row.nickname, role })
 }
 
 function getAccountFromRequest(request)
@@ -982,7 +1061,7 @@ async function apiVerifyChallenge(request, response)
 
     const body = await readJsonBody(request)
     const action = String((body && body.action) || '').trim().slice(0, 32)
-    const result = humanVerify.issueChallenge({ action, ip: clientIp(request) })
+    const result = humanVerify.issueChallenge({ action, ip: getClientIp(request) })
 
     if(!result.ok)
         return sendJson(response, 429, { error: result.error || 'rate', retryAfter: result.retryAfter })
@@ -999,7 +1078,7 @@ async function apiVerifyAnswer(request, response)
     const body = await readJsonBody(request)
     const result = humanVerify.verifyAnswer({
         id: body && body.id,
-        ip: clientIp(request),
+        ip: getClientIp(request),
         answer: body && body.answer,
         behavior: body && body.behavior
     })
@@ -1022,7 +1101,9 @@ async function apiRegister(request, response)
     if(!db)
         return sendJson(response, 503, { error: 'server' })
 
-    const ip = clientIp(request)
+    // 走 nginx 时 socket 全是 127.0.0.1，必须取真实客户端 IP，
+    // 否则所有人共用一个注册配额（30 次/小时等于全服共享）
+    const ip = getClientIp(request)
 
     if(!allowRegisterFromIp(ip))
         return sendJson(response, 429, { error: 'ip' })
@@ -1090,7 +1171,10 @@ async function apiRegister(request, response)
 
         // 用引导密钥开通的管理员账号，留一条审计
         if(role === 'admin')
-            logAdminAction('bootstrap', 'grant', key, 0, 0, clientIp(request))
+            logAdminAction('bootstrap', 'grant', key, 0, 0, getClientIp(request))
+
+        // 管理员新号余额为 0，低于保底线，这里直接补上
+        grantAdminPointFloor(key, role)
     }
     catch
     {
@@ -1108,7 +1192,7 @@ async function apiRegister(request, response)
     sendJson(response, 200, {
         ok: true,
         token,
-        user: { username: key, nickname: username, role },
+        user: getAccountView({ username: key, nickname: username, role }),
         progress: null
     })
 }
@@ -1129,13 +1213,16 @@ async function apiLogin(request, response)
         return sendJson(response, 400, { error: 'password' })
 
     const key = usernameKey(username)
+    const ip = getClientIp(request)
 
-    if(isLoginLocked(key))
-        return sendJson(response, 429, { error: 'locked' })
+    // 只拖慢，不封锁：失败过几次就多等几百毫秒，密码正确照样能进
+    const failDelay = loginFailDelay(key)
 
-    const ip = clientIp(request)
+    if(failDelay > 0)
+        await new Promise((resolve) => setTimeout(resolve, failDelay))
 
-    if(isLoginIpThrottled(ip))
+    // 同一个 IP 反复失败到阈值会进黑名单（管理员可在积分面板里解封）
+    if(isIpBlacklisted(ip))
         return sendJson(response, 429, { error: 'ip' })
 
     // 人机验证：通行证绑定 login 动作 + IP；核对后立刻核销，
@@ -1155,7 +1242,13 @@ async function apiLogin(request, response)
     if(!user)
     {
         await scryptV2(password, 'missing-account-dummy-salt').catch(() => null)
-        recordLoginIpFail(ip)
+        recordLoginFail(key, ip)
+
+        // 同一个 IP 一分钟内错太多次：只让这个 IP 的失败请求歇一分钟。
+        // 判断放在密码校验之后，所以正确密码永远不会走到这里。
+        if(isLoginIpFlooding(ip))
+            return sendJson(response, 429, { error: 'ip' })
+
         return sendJson(response, 401, { error: 'authFailed' })
     }
 
@@ -1167,20 +1260,27 @@ async function apiLogin(request, response)
         if(user.role === 'admin' || ADMIN_USERNAMES.has(key))
             logAdminAction(key, 'loginFail', '', 0, 0, ip)
 
-        recordLoginFail(key)
-        recordLoginIpFail(ip)
+        recordLoginFail(key, ip)
+
+        if(isLoginIpFlooding(ip))
+            return sendJson(response, 429, { error: 'ip' })
+
         return sendJson(response, 401, { error: 'authFailed' })
     }
 
     // 旧格式哈希：登录成功后顺手升级成更强的 v2
     await upgradePasswordIfNeeded(password, key, verified.needsRehash)
 
+    // 登录成功就清掉这个用户的失败记录
     loginFails.delete(key)
 
     const token = createSession(key)
     const role = syncRole(key, user.role)
 
     ensureWallet(key)
+
+    // 管理员余额低于保底线就自动补分（普通玩家什么都不做）
+    grantAdminPointFloor(key, role)
 
     // 管理员每次登录都记一条，方便发现异常时间 / 异常 IP
     if(role === 'admin')
@@ -1191,7 +1291,7 @@ async function apiLogin(request, response)
     sendJson(response, 200, {
         ok: true,
         token,
-        user: { username: key, nickname: user.display, role },
+        user: getAccountView({ username: key, nickname: user.display, role }),
         progress: readProgress(key)
     })
 }
@@ -1220,12 +1320,10 @@ async function apiChangeNickname(request, response)
     if(!account)
         return
 
-    const ip = clientIp(request)
+    const ip = getClientIp(request)
 
-    if(isLoginLocked(account.username))
-        return sendJson(response, 429, { error: 'locked' })
-
-    if(isLoginIpThrottled(ip))
+    // 只挡「被拉黑的来源 IP」，不锁账号：正常用户改资料不受影响
+    if(isIpBlacklisted(ip))
         return sendJson(response, 429, { error: 'ip' })
 
     const body = await readJsonBody(request)
@@ -1282,12 +1380,10 @@ async function apiChangePassword(request, response)
     if(!account)
         return
 
-    const ip = clientIp(request)
+    const ip = getClientIp(request)
 
-    if(isLoginLocked(account.username))
-        return sendJson(response, 429, { error: 'locked' })
-
-    if(isLoginIpThrottled(ip))
+    // 只挡「被拉黑的来源 IP」，不锁账号：正常用户改密码不受影响
+    if(isIpBlacklisted(ip))
         return sendJson(response, 429, { error: 'ip' })
 
     const body = await readJsonBody(request)
@@ -1353,7 +1449,7 @@ async function apiLogout(request, response)
         db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(match[1].trim()))
 
         if(account && account.role === 'admin')
-            logAdminAction(account.username, 'logout', '', 0, 0, clientIp(request))
+            logAdminAction(account.username, 'logout', '', 0, 0, getClientIp(request))
     }
 
     sendJson(response, 200, { ok: true })
@@ -1610,7 +1706,7 @@ async function apiAccounts(request, response)
 
     if(account.role !== 'admin')
     {
-        logAdminAction(account.username, 'denied', '/api/accounts', 0, 0, clientIp(request))
+        logAdminAction(account.username, 'denied', '/api/accounts', 0, 0, getClientIp(request))
         return sendJson(response, 403, { error: 'forbidden' })
     }
 
@@ -1659,7 +1755,7 @@ async function apiAdminAudit(request, response)
 
     if(account.role !== 'admin')
     {
-        logAdminAction(account.username, 'denied', '/api/admin/audit', 0, 0, clientIp(request))
+        logAdminAction(account.username, 'denied', '/api/admin/audit', 0, 0, getClientIp(request))
         return sendJson(response, 403, { error: 'forbidden' })
     }
 
@@ -1700,7 +1796,7 @@ async function apiAdminBlacklist(request, response)
 
     if(account.role !== 'admin')
     {
-        logAdminAction(account.username, 'denied', '/api/admin/blacklist', 0, 0, clientIp(request))
+        logAdminAction(account.username, 'denied', '/api/admin/blacklist', 0, 0, getClientIp(request))
         return sendJson(response, 403, { error: 'forbidden' })
     }
 
@@ -1730,7 +1826,7 @@ async function apiAdminUnblock(request, response)
 
     if(account.role !== 'admin')
     {
-        logAdminAction(account.username, 'denied', '/api/admin/blacklist/remove', 0, 0, clientIp(request))
+        logAdminAction(account.username, 'denied', '/api/admin/blacklist/remove', 0, 0, getClientIp(request))
         return sendJson(response, 403, { error: 'forbidden' })
     }
 
@@ -1743,7 +1839,7 @@ async function apiAdminUnblock(request, response)
     const removed = db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(ip).changes
 
     if(removed)
-        logAdminAction(account.username, 'unblock', ip, 0, 0, clientIp(request))
+        logAdminAction(account.username, 'unblock', ip, 0, 0, getClientIp(request))
 
     sendJson(response, 200, { ok: true, removed })
 }
@@ -1848,7 +1944,7 @@ async function apiPointsMint(request, response)
 
     if(account.role !== 'admin')
     {
-        logAdminAction(account.username, 'denied', '/api/points/mint', 0, 0, clientIp(request))
+        logAdminAction(account.username, 'denied', '/api/points/mint', 0, 0, getClientIp(request))
         return sendJson(response, 403, { error: 'forbidden' })
     }
 
@@ -1886,7 +1982,7 @@ async function apiPointsMint(request, response)
     const isDeduct = amount < 0
     const absAmount = Math.abs(amount)
     let balance
-    const ip = clientIp(request)
+    const ip = getClientIp(request)
 
     try
     {
@@ -1993,7 +2089,7 @@ async function apiAdvisor(request, response)
         return sendJson(response, 503, { error: 'noKey', message: '服务器还没配置 DEEPSEEK_API_KEY，基地 AI 暂时无法应答。' })
 
     // 粗粒度限流：同一 IP 提问太快就挡一下，免得手滑连点烧钱
-    const ip = clientIp(request)
+    const ip = getClientIp(request)
     const now = Date.now()
 
     if(now - (advisorLast.get(ip) || 0) < ADVISOR_MIN_INTERVAL)
@@ -2200,13 +2296,13 @@ setInterval(() =>
 
         db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now)
 
-        for(const [ key, record ] of loginFails)
-            if(now > record.until)
+        for(const [ key, list ] of loginFails)
+            if(!pruneTimes(list, now, LOGIN_SLOWDOWN_WINDOW).length)
                 loginFails.delete(key)
 
         for(const [ ip, list ] of loginIpFails)
         {
-            const fresh = list.filter((time) => now - time < LOGIN_IP_FAIL_WINDOW)
+            const fresh = list.filter((time) => now - time < IP_BLACKLIST_WINDOW)
 
             if(fresh.length)
                 loginIpFails.set(ip, fresh)

@@ -120,6 +120,10 @@ async function api(base, pathname, options = {})
     if(options.body)
         headers['Content-Type'] = 'application/json'
 
+    // 服务端只信任本机代理给的 X-Real-IP；测试直连 127.0.0.1，要模拟真实 IP 得自己带上
+    if(options.headers)
+        Object.assign(headers, options.headers)
+
     const response = await fetch(`${base}${pathname}`, {
         method: options.method || 'GET',
         headers,
@@ -601,11 +605,11 @@ test('积分防护：管理员名抢注、退出登录、转账节流与登录�
         assert.equal(newLogin.status, 200)
     })
 
-    await t.test('连续输错密码会锁定账号 5 分钟', async () =>
+    await t.test('连续输错密码只拖慢、不锁号（防止被别人恶意锁死）', async () =>
     {
         await register(server.base, 'lockme')
 
-        for(let i = 0; i < 5; i++)
+        for(let i = 0; i < 6; i++)
         {
             const failed = await api(server.base, '/api/login', {
                 method: 'POST',
@@ -616,12 +620,13 @@ test('积分防护：管理员名抢注、退出登录、转账节流与登录�
             assert.equal(failed.data.error, 'authFailed')
         }
 
-        const locked = await api(server.base, '/api/login', {
+        // 连错 6 次之后拿正确密码依旧能进：不存在「锁号」这个状态，只多等一会儿
+        const recovered = await api(server.base, '/api/login', {
             method: 'POST',
-            body: { username: 'lockme', password: 'WrongPassword1' },
+            body: { username: 'lockme', password: PASSWORD },
         })
-        assert.equal(locked.status, 429)
-        assert.equal(locked.data.error, 'locked')
+        assert.equal(recovered.status, 200)
+        assert.ok(recovered.data.token)
     })
 
     await t.test('异常 IP 会被拉黑，管理员可见并可解除', async () =>
@@ -636,6 +641,7 @@ test('积分防护：管理员名抢注、退出登录、转账节流与登录�
 
         const blocked = await api(server.base, '/api/login', {
             method: 'POST',
+            headers: { 'x-real-ip': '127.0.0.1' },
             body: { username: 'ipblockeduser', password: 'WrongPassword1' },
         })
         assert.equal(blocked.status, 429)

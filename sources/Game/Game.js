@@ -57,6 +57,7 @@ import { Train } from './World/Train.js'
 import { Points } from './Points.js'
 import { Phone } from './Phone.js'
 import { AccountSecurity } from './AccountSecurity.js'
+import { RemotePlayers } from './RemotePlayers.js'
 
 export class Game
 {
@@ -268,6 +269,7 @@ export class Game
         // this.monitoring = new Monitoring()
         this.world.step(1)
         this.world.loadDeferredResources()
+        this.remotePlayers = new RemotePlayers()
         this.points = new Points()
         this.phone = new Phone()
         this.accountSecurity = new AccountSecurity()
