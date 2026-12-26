@@ -234,6 +234,12 @@ const LOGIN_SLOWDOWN_MAX = 1500
 const LOGIN_IP_FAIL_MAX = 60
 const LOGIN_IP_FAIL_WINDOW = 60 * 1000
 
+// 再加一道「短时锁号」兜底：连着错到 10 次才锁，而且只锁 1 分钟 ——
+// 阈值远高于「手滑打错」，锁的时间也远比脚本跑一轮爆破短，
+// 既不挡正常用户，又能给纯暴力破解踩一下刹车（1 分钟足够劝退大部分扫描器）。
+const LOGIN_LOCK_FAILS = Math.max(5, Number(process.env.LOGIN_LOCK_FAILS) || 10)
+const LOGIN_LOCK_TIME = Math.max(10 * 1000, Number(process.env.LOGIN_LOCK_TIME) || 60 * 1000)
+
 // 人机验证 2.0 额外加的：同一个 IP 反复失败累计到阈值就进黑名单（持久化），
 // 管理员能在积分面板里看到并手动解封；黑名单 1 小时后自动解除。
 const IP_BLACKLIST_MAX_FAILS = Math.max(1, Number(process.env.LOGIN_IP_MAX_FAILS) || 20)
@@ -858,6 +864,20 @@ function recordLoginFail(key, ip)
         recordLoginIpFail(ip)
 }
 
+// 连续失败到阈值就短暂锁号：返回还要等多久（毫秒），0 表示没锁
+function loginLockRemaining(key)
+{
+    const list = loginFails.get(key)
+
+    if(!list || list.length < LOGIN_LOCK_FAILS)
+        return 0
+
+    const lastFail = list[list.length - 1]
+    const remaining = LOGIN_LOCK_TIME - (Date.now() - lastFail)
+
+    return remaining > 0 ? remaining : 0
+}
+
 // 这个 IP 是不是正在高频试错。注意：只在「密码已经错了」之后才拿它做判断，
 // 所以拿着正确密码的人永远不会被它挡住。
 function isLoginIpFlooding(ip)
@@ -1215,11 +1235,15 @@ async function apiLogin(request, response)
     const key = usernameKey(username)
     const ip = getClientIp(request)
 
-    // 只拖慢，不封锁：失败过几次就多等几百毫秒，密码正确照样能进
+    // 只拖慢：失败过几次就多等几百毫秒，密码正确照样能进
     const failDelay = loginFailDelay(key)
 
     if(failDelay > 0)
         await new Promise((resolve) => setTimeout(resolve, failDelay))
+
+    // 连着错到阈值才短暂锁号（默认 10 次 / 1 分钟），给纯爆破踩一脚刹车
+    if(loginLockRemaining(key) > 0)
+        return sendJson(response, 429, { error: 'locked' })
 
     // 同一个 IP 反复失败到阈值会进黑名单（管理员可在积分面板里解封）
     if(isIpBlacklisted(ip))

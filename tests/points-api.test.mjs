@@ -629,6 +629,35 @@ test('积分防护：管理员名抢注、退出登录、转账节流与登录�
         assert.ok(recovered.data.token)
     })
 
+    await t.test('连错到 10 次会短暂锁号，止住纯爆破', async () =>
+    {
+        await register(server.base, 'lockhard')
+
+        for(let i = 0; i < 10; i++)
+        {
+            const failed = await api(server.base, '/api/login', {
+                method: 'POST',
+                body: { username: 'lockhard', password: 'WrongPassword1' },
+            })
+
+            assert.equal(failed.status, 401)
+        }
+
+        const locked = await api(server.base, '/api/login', {
+            method: 'POST',
+            body: { username: 'lockhard', password: PASSWORD },
+        })
+        assert.equal(locked.status, 429)
+        assert.equal(locked.data.error, 'locked')
+
+        // 只锁这一个用户名，其他人的登录完全不受影响
+        const other = await api(server.base, '/api/login', {
+            method: 'POST',
+            body: { username: 'lockme', password: PASSWORD },
+        })
+        assert.equal(other.status, 200)
+    })
+
     await t.test('异常 IP 会被拉黑，管理员可见并可解除', async () =>
     {
         const db = new DatabaseSync(server.dbFile)

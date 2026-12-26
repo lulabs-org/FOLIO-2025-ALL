@@ -55,7 +55,7 @@ const ERROR_TEXT = {
     passwordTaken: 'Someone is already using that password, please pick another one',
     registered: 'This username is already taken',
     authFailed: 'Wrong username or password',
-    locked: 'Too many failed attempts, please try again in 5 minutes',
+    locked: 'Too many failed attempts, please try again in a minute',
     ip: 'Too many attempts from this address, try again in 1 hour',
     server: 'The account service did not answer — retrying automatically, no need to refresh',
     network: 'Cannot reach the account service yet — it is retried every few seconds',
