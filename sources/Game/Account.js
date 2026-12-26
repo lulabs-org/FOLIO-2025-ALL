@@ -20,6 +20,8 @@
  */
 
 import * as THREE from 'three/webgpu'
+import { HumanVerify } from '../../shared/human-verify/client.js'
+import '../../shared/human-verify/human-verify.css'
 
 const TOKEN_KEY = 'accountToken'
 const USER_KEY = 'accountUser'
@@ -52,12 +54,12 @@ const ERROR_TEXT = {
     weakPassword: 'That password is too easy to guess, please pick another one',
     passwordTaken: 'Someone is already using that password, please pick another one',
     registered: 'This username is already taken',
-    notRegistered: 'No account with this username was found',
-    wrongPassword: 'Wrong password',
-    locked: 'Too many failed attempts, please try again in 15 minutes',
-    ip: 'Too many attempts from here, try again later',
+    authFailed: 'Wrong username or password',
+    locked: 'Too many failed attempts, please try again in a minute',
+    ip: 'Too many attempts from this address, try again in 1 hour',
     server: 'The account service did not answer — retrying automatically, no need to refresh',
-    network: 'Cannot reach the account service yet — it is retried every few seconds'
+    network: 'Cannot reach the account service yet — it is retried every few seconds',
+    captcha: 'Please complete the human verification above first'
 }
 
 export class Account
@@ -141,6 +143,7 @@ export class Account
             errorText: element.querySelector('.js-account-error-text'),
             submit: element.querySelector('.js-account-submit'),
             submitLabel: element.querySelector('.js-account-submit-label'),
+            verify: element.querySelector('.js-account-verify'),
             connection: element.querySelector('.js-account-connection'),
             connectionText: element.querySelector('.js-account-connection-text'),
             logout: document.querySelector('.js-account-logout'),
@@ -169,6 +172,16 @@ export class Account
 
         // 菜单里那行「Account」：登出 + 显示当前昵称
         this.ui.logout?.addEventListener('click', () => this.logout())
+
+        // 人机验证：登录 / 注册前先过这道（通行证绑动作，切换 tab 会自动换题）
+        if(this.ui.verify)
+        {
+            this.verify = new HumanVerify(this.ui.verify, {
+                action: this.mode,
+                language: 'en',
+                onVerified: () => this.setError(null)
+            })
+        }
 
         this.setMode('login')
 
@@ -212,6 +225,9 @@ export class Account
         this.setStatus(this.mode === 'register'
             ? 'Pick a username, then a password of 6 or more characters that is hard to guess. Write it down — there is no way to recover it.'
             : 'Sign in to play online and keep your progress on every device.')
+
+        // 通行证绑定动作：换了 tab 就换题（首次调用时 action 相同，不会重复要题）
+        this.verify?.setAction(this.mode)
 
         this.setError(null)
     }
@@ -596,6 +612,29 @@ export class Account
 
     logout()
     {
+        const token = this.token
+
+        if(token)
+        {
+            // 通知服务器作废这枚 token：即使它已经被复制走，退出后也用不了。
+            // keepalive 保证紧接着的页面刷新不会把请求掐掉。
+            try
+            {
+                fetch('/api/logout', {
+                    method: 'POST',
+                    headers: { Authorization: `Bearer ${token}` },
+                    keepalive: true
+                }).catch(() =>
+                {
+                    // 断网也不挡退出
+                })
+            }
+            catch
+            {
+                // 同上
+            }
+        }
+
         this.clearToken()
         window.location.reload()
     }
@@ -664,6 +703,14 @@ export class Account
             return
         }
 
+        // 人机验证没过就不白跑一趟服务器
+        if(this.verify && !this.verify.isVerified())
+        {
+            this.setError(ERROR_TEXT.captcha)
+            this.verify.focus()
+            return
+        }
+
         const path = this.mode === 'register' ? '/api/register' : '/api/login'
 
         this.setBusy(true)
@@ -674,7 +721,9 @@ export class Account
 
         try
         {
-            result = await this.request(path, { body: { username, password } })
+            result = await this.request(path, {
+                body: { username, password, verifyToken: this.verify ? this.verify.getToken() : '' }
+            })
         }
         finally
         {
@@ -683,25 +732,21 @@ export class Account
 
         if(!result.ok)
         {
-            this.setError(ERROR_TEXT[result.error] || ERROR_TEXT.server, result.error === 'wrongPassword' ? this.ui.password : this.ui.username)
+            const keepVerify = [ 'username', 'password', 'match', 'sameAsUsername', 'weakPassword', 'registered', 'forbidden', 'locked', 'ip' ]
+
+            this.setError(
+                ERROR_TEXT[result.error] || ERROR_TEXT.server,
+                result.error === 'captcha' ? null : this.ui.username
+            )
+
+            // 通行证被拒 / 已核销 / 过期 / 密码错 / 服务异常：重新过一遍人机验证；
+            // 输入格式之类的低级错误（keepVerify）不打扰用户
+            if(!keepVerify.includes(result.error))
+                this.verify?.reset()
 
             // 连不上 / 服务端报错：立刻重探一次，状态灯跟着变，恢复了自己会亮绿
             if(result.error === 'network' || result.error === 'server')
                 this.probeService()
-
-            // 这个名字还没人注册，顺手把人引到"注册"那一栏。
-            // 这里不报红：报红会让人以为"注册失败了"，其实只是"还没注册，接着走下一步"
-            if(result.error === 'notRegistered' && this.mode === 'login')
-            {
-                const keepPassword = this.ui.password.value
-
-                this.setMode('register')
-                this.setStatus('No account with this username yet — type the same password again below, then press "Create account".')
-                this.ui.username.value = username
-                this.ui.password.value = keepPassword
-                this.ui.confirm.value = ''
-                this.ui.confirm?.focus()
-            }
 
             return
         }
