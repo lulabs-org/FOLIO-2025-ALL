@@ -15,19 +15,36 @@
 // 需要 Node 22.5+（用到内置的 node:sqlite）。
 //
 // 接口一览（前端对应 Account.js）：
-//   POST /api/register  { username, password }            -> { ok, token, user, progress }
-//   POST /api/login     { username, password }            -> { ok, token, user, progress }
+//   POST /api/register  { username, password, verifyToken } -> { ok, token, user, progress }（需先过人机验证）
+//   POST /api/login     { username, password, verifyToken } -> { ok, token, user, progress }（需先过人机验证）
 //   GET  /api/me         Header: Authorization: Bearer t  -> { ok, user, progress }
+//   POST /api/logout     Header: Authorization: Bearer t  -> { ok }（删除当前会话）
+//   POST /api/account/nickname  { nickname, password }    -> { ok, user }（改名，需当前密码）
+//   POST /api/account/password  { currentPassword, newPassword } -> { ok }（改密码并踢掉其他设备）
+// 人机验证（HUMAN_VERIFY=off 时整段关闭）：
+//   POST /api/verify/challenge { action }                -> { ok, challenge }（发题，答案只在服务端内存）
+//   POST /api/verify/answer    { id, answer, behavior }  -> { ok, token, expiresIn }（判分，通过发一次性通行证）
 //   GET  /api/ping                                       -> { ok, service }（登录界面的状态灯用）
 //   POST /api/progress   Header: Bearer + { progress }    -> { ok }
 // 积分（账号就是积分账户，仅登录后可用）：
 //   GET  /api/points[?leaderboard=1]     Header: Bearer  -> { ok, user, balance, ledger [, leaderboard] }
 //   GET  /api/points/leaderboard         Header: Bearer  -> { ok, players, count, me }
 //   POST /api/points/transfer            { to, amount }  -> { ok, amount, balance, peer }
-//   POST /api/points/mint                { to?, amount } -> { ok, amount, balance, target }（仅管理员）
+//   POST /api/points/mint                { to?, amount } -> { ok, amount, balance, target, action }（仅管理员；正数加分、负数扣分）
 //   GET  /api/accounts?q=                Header: Bearer  -> { ok, accounts }（仅管理员）
+//   GET  /api/admin/audit?limit=20       Header: Bearer  -> { ok, items }（仅管理员，加分/授权留痕）
+// 造车厂（P1：报价 / 下单 / 工时 / 提车）：
+//   POST /api/cars/quote                 { config }    -> { ok, quote, balance }
+//   POST /api/cars/orders                { quote_id }  -> { ok, order, balance }
+//   GET  /api/cars/orders                Header: Bearer -> { ok, now, orders }
+//   POST /api/cars/orders/:id/cancel                    -> { ok, refund, order, balance }
+//   POST /api/cars/orders/:id/deliver                   -> { ok, order, car }
+//   GET  /api/cars                       Header: Bearer -> { ok, cars }
+//   POST /api/cars/:id/tune              Header: Bearer, { paint } -> { ok, price, car, balance }
+//   GET  /api/showroom[?model=&sort=]                   -> { ok, now, cars }（公开）
+//   POST /api/cars/:id/like              Header: Bearer -> { ok, liked, likeCount, bonus }
 // 错误码用名字回给前端（不暴露细节）：username / password / weakPassword / sameAsUsername /
-//   registered / notRegistered / wrongPassword / ip / auth / server
+//   registered / notRegistered / wrongPassword / locked / ip / auth / server / captcha
 
 import http from 'node:http'
 import https from 'node:https'
@@ -36,6 +53,7 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
+import { createHumanVerify } from '../../shared/human-verify/server.js'
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url))
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000
@@ -98,6 +116,35 @@ const ADMIN_USERNAMES = new Set(
         .filter(Boolean)
 )
 
+// 管理员用户名是公开的，如果谁先注册谁就自动变管理员，等于把加分权限送人。
+// 所以首次注册管理员名字必须带上 .env 里的 ADMIN_BOOTSTRAP_KEY；
+// 没配这个 key 时直接拒绝注册管理员名（已有管理员账号不受影响，照常登录）。
+const ADMIN_BOOTSTRAP_KEY = process.env.ADMIN_BOOTSTRAP_KEY || ''
+
+// —— 人机验证（Human Verify）——
+// 登录 / 注册前先过一道人机验证（点选文字 / 滑动拼图 / 工作量证明），通过后拿
+// 一次性通行证 verifyToken，提交登录 / 注册时带上，服务端核销后才继续。
+//   HUMAN_VERIFY=off                     关闭校验（本地调试 / 自动化测试用）
+//   HUMAN_VERIFY_TYPES=click,slider,pow,shape,trace,rotate,input  出题类型（默认 click,slider；pow 是无感工作量证明）
+//   HUMAN_VERIFY_TEST_MODE=1             测试模式：答案随题目下发（仅限自动化测试，线上切勿开启）
+const HUMAN_VERIFY_REQUIRED = process.env.HUMAN_VERIFY !== 'off'
+const HUMAN_VERIFY_TYPES = String(process.env.HUMAN_VERIFY_TYPES || 'click,slider')
+    .split(',')
+    .map((type) => type.trim().toLowerCase())
+    .filter((type) => [ 'click', 'slider', 'pow', 'shape', 'trace', 'rotate', 'input' ].includes(type))
+const humanVerify = createHumanVerify({
+    types: HUMAN_VERIFY_TYPES.length ? HUMAN_VERIFY_TYPES : [ 'click', 'slider' ],
+    debugAnswers: process.env.HUMAN_VERIFY_TEST_MODE === '1'
+})
+
+function secretMatches(provided, expected)
+{
+    const a = Buffer.from(String(provided))
+    const b = Buffer.from(String(expected))
+
+    return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b)
+}
+
 // 账号视图：标记由服务端在登录 / 恢复会话时算好，前端不需要在构建时注入任何东西
 function getAccountView(account)
 {
@@ -158,7 +205,7 @@ function notifyMultiplayer(usernames)
 // 代价是：没有手机号或邮箱，所以什么都找不回密码，注册时务必记牢。
 //
 // 密码不存明文，存的是 scrypt 派生出来的哈希 + 每个账号独立的随机盐。
-const SESSION_TTL = 30 * 24 * 60 * 60 * 1000   // 登录状态保持 30 天
+const SESSION_TTL = 24 * 60 * 60 * 1000   // 登录状态保持 24 小时（前端本来每次进游戏都要重登，短一点更安全）
 const MAX_PROGRESS_BYTES = 64 * 1024           // 进度存档大小上限
 const MAX_BODY_BYTES = 128 * 1024              // 请求体上限
 
@@ -171,9 +218,8 @@ const PASSWORD_MAX = 128
 // 一是挡批量注册，二是挡"拿注册接口反复试探某个密码有没有人用过"。
 // 定得松一点：公司或学校共用出口 IP，同一条网线上可能有好几个人在注册。
 const REGISTER_IP_HOURLY_LIMIT = 30
-
 // 登录失败怎么处理（这里刻意「只拖慢、不封号」）：
-// 旧逻辑是「同一个用户名连错 10 次，锁这个账号 15 分钟」，锁的是账号本身 ——
+// 旧逻辑是「同一个用户名连错 N 次，锁这个账号一段时间」，锁的是账号本身 ——
 // 任何人拿脚本对着别人的用户名狂输错密码，就能把那个号锁死；换个用户名接着打，
 // 全服的人都会被自己的号挡在门外，而且他不停手就永远解不开。
 // 现在拆成两条互不牵连的限制：
@@ -186,6 +232,23 @@ const LOGIN_SLOWDOWN_STEP = 150
 const LOGIN_SLOWDOWN_MAX = 1500
 const LOGIN_IP_FAIL_MAX = 60
 const LOGIN_IP_FAIL_WINDOW = 60 * 1000
+
+// 再加一道「短时锁号」兜底：连着错到 10 次才锁，而且只锁 1 分钟 ——
+// 阈值远高于「手滑打错」，锁的时间也远比脚本跑一轮爆破短，
+// 既不挡正常用户，又能给纯暴力破解踩一下刹车（1 分钟足够劝退大部分扫描器）。
+const LOGIN_LOCK_FAILS = Math.max(5, Number(process.env.LOGIN_LOCK_FAILS) || 10)
+const LOGIN_LOCK_TIME = Math.max(10 * 1000, Number(process.env.LOGIN_LOCK_TIME) || 60 * 1000)
+
+// 人机验证 2.0 额外加的：同一个 IP 反复失败累计到阈值就进黑名单（持久化），
+// 管理员能在积分面板里看到并手动解封；黑名单 1 小时后自动解除。
+const IP_BLACKLIST_MAX_FAILS = Math.max(1, Number(process.env.LOGIN_IP_MAX_FAILS) || 20)
+const IP_BLACKLIST_WINDOW = 15 * 60 * 1000
+const IP_BLACKLIST_TIME = 60 * 60 * 1000
+
+// 转账节流：给被盗 token 快速清空余额加一道阻力，也避免脚本刷流水
+const TRANSFER_MIN_INTERVAL = 1000
+const TRANSFER_WINDOW = 10 * 60 * 1000
+const TRANSFER_MAX_PER_WINDOW = 20
 
 // 存档放在同目录的 data.db，跟代码分开，删代码不会顺手删掉账号。
 // ACCOUNT_DB_FILE 只给测试用，指向临时库，避免污染真实账号数据。
@@ -257,9 +320,32 @@ try
             balance_after  INTEGER NOT NULL
         );
 
+        -- 管理员操作审计：加分、授权等敏感操作留痕，只有管理员能看
+        CREATE TABLE IF NOT EXISTS admin_audit (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            at             INTEGER NOT NULL,
+            actor          TEXT NOT NULL,
+            action         TEXT NOT NULL,
+            target         TEXT NOT NULL DEFAULT '',
+            amount         INTEGER NOT NULL DEFAULT 0,
+            balance_after  INTEGER NOT NULL DEFAULT 0,
+            ip             TEXT NOT NULL DEFAULT ''
+        );
+
+        -- 登录异常 IP 黑名单：只有管理员能看到，到期自动失效
+        CREATE TABLE IF NOT EXISTS ip_blacklist (
+            ip          TEXT PRIMARY KEY,
+            fail_count  INTEGER NOT NULL DEFAULT 0,
+            reason      TEXT NOT NULL DEFAULT '',
+            created_at  INTEGER NOT NULL,
+            until       INTEGER NOT NULL
+        );
+
         CREATE INDEX IF NOT EXISTS sessions_username ON sessions (username);
         CREATE INDEX IF NOT EXISTS point_ledger_at ON point_ledger (at);
         CREATE INDEX IF NOT EXISTS wallets_balance ON wallets (balance);
+        CREATE INDEX IF NOT EXISTS admin_audit_at ON admin_audit (at);
+        CREATE INDEX IF NOT EXISTS ip_blacklist_until ON ip_blacklist (until);
     `)
 
     addMissingColumns()
@@ -350,6 +436,7 @@ function syncRole(username, role)
     if(ADMIN_USERNAMES.has(username) && role !== 'admin')
     {
         db.prepare("UPDATE users SET role = 'admin' WHERE username = ?").run(username)
+        logAdminAction('config', 'grant', username, 0, 0, '')
         return 'admin'
     }
 
@@ -467,6 +554,92 @@ function hashPassword(password, salt)
                 resolve(key.toString('hex'))
         })
     })
+}
+
+// ———— 新版密码哈希 v2 ————
+// 比旧版更慢的 scrypt 参数 + 服务器 pepper；哈希串里自带参数，
+// 以后要再升级只加版本号即可，老账号登录成功后会自动换成新格式。
+const SCRYPT_V2 = { N: 32768, r: 8, p: 1, maxmem: 96 * 1024 * 1024 }
+
+function scryptV2(password, salt)
+{
+    return new Promise((resolve, reject) =>
+    {
+        crypto.scrypt(pepper + password, salt, SCRYPT_KEYLEN, SCRYPT_V2, (error, key) =>
+        {
+            if(error)
+                reject(error)
+            else
+                resolve(key.toString('hex'))
+        })
+    })
+}
+
+async function hashPasswordV2(password, salt)
+{
+    const key = await scryptV2(password, salt)
+
+    return `v2$${SCRYPT_V2.N}$${SCRYPT_V2.r}$${SCRYPT_V2.p}$${salt}$${key}`
+}
+
+// 校验密码：兼容旧格式，并告诉调用方是否需要顺手升级哈希
+async function verifyPassword(password, user)
+{
+    const stored = String((user && user.password_hash) || '')
+
+    if(stored.startsWith('v2$'))
+    {
+        const parts = stored.split('$')
+
+        if(parts.length !== 6)
+            return { ok: false }
+
+        const N = Number(parts[1])
+        const r = Number(parts[2])
+        const p = Number(parts[3])
+        const salt = parts[4]
+        const expected = parts[5]
+
+        if(!Number.isFinite(N) || !Number.isFinite(r) || !Number.isFinite(p))
+            return { ok: false }
+
+        const actual = await new Promise((resolve, reject) =>
+        {
+            crypto.scrypt(pepper + password, salt, SCRYPT_KEYLEN, { N, r, p, maxmem: SCRYPT_V2.maxmem }, (error, key) =>
+            {
+                if(error)
+                    reject(error)
+                else
+                    resolve(key.toString('hex'))
+            })
+        }).catch(() => null)
+
+        return { ok: !!actual && sameHash(actual, expected) }
+    }
+
+    // 旧格式：没有 pepper 的 scrypt，密码正确就顺手升级
+    const legacy = await hashPassword(password, user.salt)
+
+    return { ok: sameHash(legacy, stored), needsRehash: true }
+}
+
+// 旧哈希验证通过后，换成 v2（与登录共用）
+async function upgradePasswordIfNeeded(password, key, needsRehash)
+{
+    if(!needsRehash)
+        return
+
+    try
+    {
+        const newSalt = crypto.randomBytes(16).toString('hex')
+        const upgraded = await hashPasswordV2(password, newSalt)
+        db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE username = ?')
+            .run(upgraded, newSalt, key)
+    }
+    catch(error)
+    {
+        console.error('密码哈希升级失败：', error)
+    }
 }
 
 // 定长比较，别让响应时间泄露"猜对了几位"
@@ -684,7 +857,21 @@ function recordLoginFail(key, ip)
     loginFails.set(key, [ ...pruneTimes(loginFails.get(key), now, LOGIN_SLOWDOWN_WINDOW), now ])
 
     if(ip)
-        loginIpFails.set(ip, [ ...pruneTimes(loginIpFails.get(ip), now, LOGIN_IP_FAIL_WINDOW), now ])
+        recordLoginIpFail(ip)
+}
+
+// 连续失败到阈值就短暂锁号：返回还要等多久（毫秒），0 表示没锁
+function loginLockRemaining(key)
+{
+    const list = loginFails.get(key)
+
+    if(!list || list.length < LOGIN_LOCK_FAILS)
+        return 0
+
+    const lastFail = list[list.length - 1]
+    const remaining = LOGIN_LOCK_TIME - (Date.now() - lastFail)
+
+    return remaining > 0 ? remaining : 0
 }
 
 // 这个 IP 是不是正在高频试错。注意：只在「密码已经错了」之后才拿它做判断，
@@ -703,6 +890,115 @@ function isLoginIpFlooding(ip)
         loginIpFails.delete(ip)
 
     return list.length >= LOGIN_IP_FAIL_MAX
+}
+
+// 记录一次来源 IP 的登录失败；同一 IP 反复失败会进黑名单（管理员可在积分面板解封）
+function recordLoginIpFail(ip)
+{
+    if(!ip)
+        return
+
+    const now = Date.now()
+    const list = [ ...pruneTimes(loginIpFails.get(ip), now, IP_BLACKLIST_WINDOW), now ]
+    loginIpFails.set(ip, list)
+
+    if(list.length >= IP_BLACKLIST_MAX_FAILS && !isIpBlacklisted(ip))
+        blacklistIp(ip, list.length)
+}
+
+// ———— IP 黑名单（持久化，重启不丢）————
+
+function isIpBlacklisted(ip)
+{
+    if(!db)
+        return false
+
+    const row = db.prepare('SELECT until FROM ip_blacklist WHERE ip = ?').get(ip)
+
+    if(!row)
+        return false
+
+    if(Date.now() > row.until)
+    {
+        db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(ip)
+        return false
+    }
+
+    return true
+}
+
+function blacklistIp(ip, failCount)
+{
+    const now = Date.now()
+
+    try
+    {
+        db.prepare(`
+            INSERT INTO ip_blacklist (ip, fail_count, reason, created_at, until)
+            VALUES (?, ?, 'loginFailures', ?, ?)
+            ON CONFLICT(ip) DO UPDATE SET
+                fail_count = excluded.fail_count,
+                created_at = excluded.created_at,
+                until = excluded.until
+        `).run(ip, failCount, now, now + IP_BLACKLIST_TIME)
+
+        console.warn(`🚫 登录异常 IP 已拉黑：${ip}（${failCount} 次失败）`)
+    }
+    catch(error)
+    {
+        console.error('IP 黑名单写入失败：', error)
+    }
+}
+
+// 每个账号最近的转账时间（成功才记），防止 token 被盗后瞬间清空余额
+const transferLog = new Map()
+
+function recentTransfers(username)
+{
+    const now = Date.now()
+    const list = (transferLog.get(username) || []).filter((time) => now - time < TRANSFER_WINDOW)
+
+    if(list.length)
+        transferLog.set(username, list)
+    else
+        transferLog.delete(username)
+
+    return list
+}
+
+function allowTransferFrom(username)
+{
+    const list = recentTransfers(username)
+
+    if(list.length >= TRANSFER_MAX_PER_WINDOW)
+        return false
+
+    const last = list[list.length - 1]
+
+    return !last || Date.now() - last >= TRANSFER_MIN_INTERVAL
+}
+
+function recordTransferFrom(username)
+{
+    const list = recentTransfers(username)
+    list.push(Date.now())
+    transferLog.set(username, list)
+}
+
+// 管理员操作审计：写不进去也不能影响正常业务，所以单独兜底
+function logAdminAction(actor, action, target, amount, balanceAfter, ip)
+{
+    try
+    {
+        db.prepare(`
+            INSERT INTO admin_audit (at, actor, action, target, amount, balance_after, ip)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(Date.now(), actor, action, String(target || ''), Number(amount) || 0, Number(balanceAfter) || 0, String(ip || ''))
+    }
+    catch(error)
+    {
+        console.error('审计写入失败：', error)
+    }
 }
 
 function createSession(username)
@@ -772,6 +1068,50 @@ function readProgress(username)
     }
 }
 
+// —— 人机验证：发题 / 交卷 ——
+// 发题：按 action（login / register）出题，答案只在服务端内存里。
+async function apiVerifyChallenge(request, response)
+{
+    if(!HUMAN_VERIFY_REQUIRED)
+        return sendJson(response, 200, { ok: true, disabled: true })
+
+    const body = await readJsonBody(request)
+    const action = String((body && body.action) || '').trim().slice(0, 32)
+    const result = humanVerify.issueChallenge({ action, ip: getClientIp(request) })
+
+    if(!result.ok)
+        return sendJson(response, 429, { error: result.error || 'rate', retryAfter: result.retryAfter })
+
+    sendJson(response, 200, { ok: true, challenge: result.challenge })
+}
+
+// 交卷：对了发一次性通行证（绑 action + IP + 有效期），错了扣次数
+async function apiVerifyAnswer(request, response)
+{
+    if(!HUMAN_VERIFY_REQUIRED)
+        return sendJson(response, 200, { ok: true, disabled: true })
+
+    const body = await readJsonBody(request)
+    const result = humanVerify.verifyAnswer({
+        id: body && body.id,
+        ip: getClientIp(request),
+        answer: body && body.answer,
+        behavior: body && body.behavior
+    })
+
+    if(result.ok)
+        return sendJson(response, 200, { ok: true, token: result.token, expiresIn: result.expiresIn })
+
+    if(result.error === 'expired')
+        return sendJson(response, 410, { ok: false, error: 'expired' })
+
+    sendJson(response, 400, {
+        ok: false,
+        error: 'failed',
+        attemptsLeft: result.attemptsLeft
+    })
+}
+
 async function apiRegister(request, response)
 {
     if(!db)
@@ -794,6 +1134,14 @@ async function apiRegister(request, response)
     if(!password)
         return sendJson(response, 400, { error: 'password' })
 
+    // 人机验证：先核对一次性通行证（只核对不核销，等下面业务校验都过了再核销）
+    const verifyPass = HUMAN_VERIFY_REQUIRED
+        ? humanVerify.peekPass(body && body.verifyToken, { action: 'register', ip })
+        : { ok: true, record: null }
+
+    if(!verifyPass.ok)
+        return sendJson(response, 403, { error: 'captcha' })
+
     // 格式都对上了才算一次"真的在注册"，从这里开始才计数
     recordRegisterFromIp(ip)
 
@@ -808,10 +1156,23 @@ async function apiRegister(request, response)
     if(db.prepare('SELECT username FROM users WHERE username = ?').get(key))
         return sendJson(response, 409, { error: 'registered' })
 
+    // 管理员名字不能靠"先到先得"抢注：必须带上服务器配置的引导密钥
+    if(ADMIN_USERNAMES.has(key))
+    {
+        const adminKey = String((body && body.adminKey) || '')
+
+        if(!ADMIN_BOOTSTRAP_KEY || !secretMatches(adminKey, ADMIN_BOOTSTRAP_KEY))
+            return sendJson(response, 403, { error: 'forbidden' })
+    }
+
+    // 业务校验都过了：核销通行证，一票只能用一次
+    if(verifyPass.record && !humanVerify.consumePass(verifyPass.record))
+        return sendJson(response, 403, { error: 'captcha' })
+
     const print = passwordPrint(password)
 
     const salt = crypto.randomBytes(16).toString('hex')
-    const passwordHash = await hashPassword(password, salt)
+    const passwordHash = await hashPasswordV2(password, salt)
     const role = ADMIN_USERNAMES.has(key) ? 'admin' : 'player'
 
     try
@@ -823,6 +1184,10 @@ async function apiRegister(request, response)
 
         // 账号就是积分账户：新账号 0 分起步
         ensureWallet(key)
+
+        // 用引导密钥开通的管理员账号，留一条审计
+        if(role === 'admin')
+            logAdminAction('bootstrap', 'grant', key, 0, 0, getClientIp(request))
 
         // 管理员新号余额为 0，低于保底线，这里直接补上
         grantAdminPointFloor(key, role)
@@ -864,32 +1229,67 @@ async function apiLogin(request, response)
         return sendJson(response, 400, { error: 'password' })
 
     const key = usernameKey(username)
-    const clientIp = getClientIp(request)
+    const ip = getClientIp(request)
 
-    // 只拖慢，不封锁：失败过几次就多等几百毫秒，密码正确照样能进
+    // 只拖慢：失败过几次就多等几百毫秒，密码正确照样能进
     const failDelay = loginFailDelay(key)
 
     if(failDelay > 0)
         await new Promise((resolve) => setTimeout(resolve, failDelay))
 
+    // 连着错到阈值才短暂锁号（默认 10 次 / 1 分钟），给纯爆破踩一脚刹车
+    if(loginLockRemaining(key) > 0)
+        return sendJson(response, 429, { error: 'locked' })
+
+    // 同一个 IP 反复失败到阈值会进黑名单（管理员可在积分面板里解封）
+    if(isIpBlacklisted(ip))
+        return sendJson(response, 429, { error: 'ip' })
+
+    // 人机验证：通行证绑定 login 动作 + IP；核对后立刻核销，
+    // 密码错了也得重新过验证，挡撞库也挡刷密码
+    if(HUMAN_VERIFY_REQUIRED)
+    {
+        const verifyPass = humanVerify.peekPass(body && body.verifyToken, { action: 'login', ip })
+
+        if(!verifyPass.ok || !humanVerify.consumePass(verifyPass.record))
+            return sendJson(response, 403, { error: 'captcha' })
+    }
+
     const user = db.prepare('SELECT username, display, password_hash, salt, role FROM users WHERE username = ?').get(key)
 
+    // 统一提示：不告诉对方"账号不存在"还是"密码错"，避免被枚举账号。
+    // 账号不存在时也做一次等价耗时的哈希，响应时间上看不出差别。
     if(!user)
-        return sendJson(response, 404, { error: 'notRegistered' })
-
-    const passwordHash = await hashPassword(password, user.salt)
-
-    if(!sameHash(passwordHash, user.password_hash))
     {
-        recordLoginFail(key, clientIp)
+        await scryptV2(password, 'missing-account-dummy-salt').catch(() => null)
+        recordLoginFail(key, ip)
 
         // 同一个 IP 一分钟内错太多次：只让这个 IP 的失败请求歇一分钟。
         // 判断放在密码校验之后，所以正确密码永远不会走到这里。
-        if(isLoginIpFlooding(clientIp))
+        if(isLoginIpFlooding(ip))
             return sendJson(response, 429, { error: 'ip' })
 
-        return sendJson(response, 401, { error: 'wrongPassword' })
+        return sendJson(response, 401, { error: 'authFailed' })
     }
+
+    const verified = await verifyPassword(password, user)
+
+    if(!verified.ok)
+    {
+        // 管理员账号被撞库是高风险信号，单独留痕
+        if(user.role === 'admin' || ADMIN_USERNAMES.has(key))
+            logAdminAction(key, 'loginFail', '', 0, 0, ip)
+
+        recordLoginFail(key, ip)
+
+        if(isLoginIpFlooding(ip))
+            return sendJson(response, 429, { error: 'ip' })
+
+        return sendJson(response, 401, { error: 'authFailed' })
+    }
+
+    // 旧格式哈希：登录成功后顺手升级成更强的 v2
+    await upgradePasswordIfNeeded(password, key, verified.needsRehash)
 
     // 登录成功就清掉这个用户的失败记录
     loginFails.delete(key)
@@ -901,6 +1301,10 @@ async function apiLogin(request, response)
 
     // 管理员余额低于保底线就自动补分（普通玩家什么都不做）
     grantAdminPointFloor(key, role)
+
+    // 管理员每次登录都记一条，方便发现异常时间 / 异常 IP
+    if(role === 'admin')
+        logAdminAction(key, 'login', '', 0, 0, ip)
 
     console.log(`👤 登录：${user.display}${role === 'admin' ? '（管理员）' : ''}`)
 
@@ -923,6 +1327,152 @@ async function apiMe(request, response)
         return sendJson(response, 401, { error: 'auth' })
 
     sendJson(response, 200, { ok: true, user: account, progress: readProgress(account.username) })
+}
+
+// POST /api/account/nickname：修改显示名，必须输入当前密码
+async function apiChangeNickname(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = requireAccount(request, response)
+
+    if(!account)
+        return
+
+    const ip = getClientIp(request)
+
+    // 只挡「被拉黑的来源 IP」，不锁账号：正常用户改资料不受影响
+    if(isIpBlacklisted(ip))
+        return sendJson(response, 429, { error: 'ip' })
+
+    const body = await readJsonBody(request)
+    const nickname = cleanUsername(body && body.nickname)
+    const password = String((body && body.password) || '')
+
+    if(!nickname)
+        return sendJson(response, 400, { error: 'nickname' })
+
+    if(!password)
+        return sendJson(response, 400, { error: 'password' })
+
+    const user = db.prepare('SELECT username, display, password_hash, salt, role FROM users WHERE username = ?').get(account.username)
+
+    if(!user)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const verified = await verifyPassword(password, user)
+
+    if(!verified.ok)
+    {
+        recordLoginFail(account.username)
+        recordLoginIpFail(ip)
+        return sendJson(response, 401, { error: 'wrongPassword' })
+    }
+
+    await upgradePasswordIfNeeded(password, account.username, verified.needsRehash)
+
+    // 不能改成别人的登录名或显示名，避免冒充
+    const conflict = db.prepare(`
+        SELECT username FROM users
+        WHERE username != ? AND (username = ? OR lower(display) = ?)
+    `).get(account.username, usernameKey(nickname), nickname.toLowerCase())
+
+    if(conflict)
+        return sendJson(response, 409, { error: 'nicknameTaken' })
+
+    db.prepare('UPDATE users SET display = ? WHERE username = ?').run(nickname, account.username)
+
+    sendJson(response, 200, {
+        ok: true,
+        user: { username: account.username, nickname, role: account.role },
+    })
+}
+
+// POST /api/account/password：修改密码，必须输入当前密码；所有设备保持在线
+async function apiChangePassword(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = requireAccount(request, response)
+
+    if(!account)
+        return
+
+    const ip = getClientIp(request)
+
+    // 只挡「被拉黑的来源 IP」，不锁账号：正常用户改密码不受影响
+    if(isIpBlacklisted(ip))
+        return sendJson(response, 429, { error: 'ip' })
+
+    const body = await readJsonBody(request)
+    const currentPassword = String((body && body.currentPassword) || '')
+    const newPassword = cleanPassword(body && body.newPassword)
+
+    if(!currentPassword)
+        return sendJson(response, 400, { error: 'password' })
+
+    if(!newPassword)
+        return sendJson(response, 400, { error: 'password' })
+
+    const user = db.prepare('SELECT username, display, password_hash, salt, role FROM users WHERE username = ?').get(account.username)
+
+    if(!user)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const verified = await verifyPassword(currentPassword, user)
+
+    if(!verified.ok)
+    {
+        recordLoginFail(account.username)
+        recordLoginIpFail(ip)
+        return sendJson(response, 401, { error: 'wrongPassword' })
+    }
+
+    const weak = checkPasswordRules(account.username, newPassword)
+
+    if(weak)
+        return sendJson(response, 400, { error: weak })
+
+    if(newPassword === currentPassword)
+        return sendJson(response, 400, { error: 'samePassword' })
+
+    const salt = crypto.randomBytes(16).toString('hex')
+    const passwordHash = await hashPasswordV2(newPassword, salt)
+
+    db.prepare('UPDATE users SET password_hash = ?, salt = ? WHERE username = ?')
+        .run(passwordHash, salt, account.username)
+
+    loginFails.delete(account.username)
+
+    if(account.role === 'admin')
+        logAdminAction(account.username, 'password', '', 0, 0, ip)
+
+    sendJson(response, 200, { ok: true })
+}
+
+// POST /api/logout：把这枚 token 从服务器删掉。
+// 就算 token 已经被别人复制走，退出登录后它也不能再用了。
+async function apiLogout(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const header = request.headers['authorization'] || ''
+    const match = /^Bearer\s+(.+)$/i.exec(header)
+
+    if(match && match[1])
+    {
+        const account = getAccountFromRequest(request)
+
+        db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(match[1].trim()))
+
+        if(account && account.role === 'admin')
+            logAdminAction(account.username, 'logout', '', 0, 0, getClientIp(request))
+    }
+
+    sendJson(response, 200, { ok: true })
 }
 
 async function apiSaveProgress(request, response)
@@ -1175,7 +1725,10 @@ async function apiAccounts(request, response)
         return
 
     if(account.role !== 'admin')
+    {
+        logAdminAction(account.username, 'denied', '/api/accounts', 0, 0, getClientIp(request))
         return sendJson(response, 403, { error: 'forbidden' })
+    }
 
     let query = ''
 
@@ -1207,6 +1760,108 @@ async function apiAccounts(request, response)
     }))
 
     sendJson(response, 200, { ok: true, accounts })
+}
+
+// GET /api/admin/audit?limit=20：管理员操作审计（加分、授权等），仅管理员可见
+async function apiAdminAudit(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = requireAccount(request, response)
+
+    if(!account)
+        return
+
+    if(account.role !== 'admin')
+    {
+        logAdminAction(account.username, 'denied', '/api/admin/audit', 0, 0, getClientIp(request))
+        return sendJson(response, 403, { error: 'forbidden' })
+    }
+
+    let limit = 20
+
+    try
+    {
+        const value = Number(new URL(request.url, 'http://localhost').searchParams.get('limit'))
+
+        if(Number.isFinite(value) && value > 0)
+            limit = Math.min(100, Math.round(value))
+    }
+    catch
+    {
+        limit = 20
+    }
+
+    const items = db.prepare(`
+        SELECT id, at, actor, action, target, amount, balance_after AS balanceAfter, ip
+        FROM admin_audit
+        ORDER BY id DESC
+        LIMIT ?
+    `).all(limit)
+
+    sendJson(response, 200, { ok: true, items })
+}
+
+// GET /api/admin/blacklist：登录异常 IP 名单（仅管理员可见，过期自动清理）
+async function apiAdminBlacklist(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = requireAccount(request, response)
+
+    if(!account)
+        return
+
+    if(account.role !== 'admin')
+    {
+        logAdminAction(account.username, 'denied', '/api/admin/blacklist', 0, 0, getClientIp(request))
+        return sendJson(response, 403, { error: 'forbidden' })
+    }
+
+    const now = Date.now()
+    db.prepare('DELETE FROM ip_blacklist WHERE until <= ?').run(now)
+
+    const items = db.prepare(`
+        SELECT ip, fail_count AS failCount, reason, created_at AS createdAt, until
+        FROM ip_blacklist
+        ORDER BY created_at DESC
+        LIMIT 50
+    `).all()
+
+    sendJson(response, 200, { ok: true, items })
+}
+
+// POST /api/admin/blacklist/remove：管理员手动解封某个 IP
+async function apiAdminUnblock(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = requireAccount(request, response)
+
+    if(!account)
+        return
+
+    if(account.role !== 'admin')
+    {
+        logAdminAction(account.username, 'denied', '/api/admin/blacklist/remove', 0, 0, getClientIp(request))
+        return sendJson(response, 403, { error: 'forbidden' })
+    }
+
+    const body = await readJsonBody(request)
+    const ip = String((body && body.ip) || '').trim()
+
+    if(!ip || ip.length > 64)
+        return sendJson(response, 400, { error: 'ip' })
+
+    const removed = db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(ip).changes
+
+    if(removed)
+        logAdminAction(account.username, 'unblock', ip, 0, 0, getClientIp(request))
+
+    sendJson(response, 200, { ok: true, removed })
 }
 
 // POST /api/points/transfer：把自己的积分转给任意用户名（离线也能收）
@@ -1248,6 +1903,11 @@ async function apiPointsTransfer(request, response)
             if(senderBalance < amount)
                 return { error: 'balance' }
 
+            // 节流：正常玩家不会一秒转好几次，脚本盗号会。
+            // 放在余额检查之后，失败请求依旧回报真实原因，不会被限流掩盖。
+            if(!allowTransferFrom(account.username))
+                return { error: 'rate' }
+
             const receiver = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(target.username)
             const targetBalance = Math.max(0, receiver ? receiver.balance : 0) + amount
             const now = Date.now()
@@ -1273,6 +1933,11 @@ async function apiPointsTransfer(request, response)
     if(result.error === 'balance')
         return sendJson(response, 400, { error: 'balance' })
 
+    if(result.error === 'rate')
+        return sendJson(response, 429, { error: 'rate' })
+
+    recordTransferFrom(account.username)
+
     notifyMultiplayer([ account.username, target.username ])
 
     console.log(`💸 ${account.nickname} → ${target.name}  ${amount}（余额 ${result.balance}）`)
@@ -1286,7 +1951,7 @@ async function apiPointsTransfer(request, response)
     })
 }
 
-// POST /api/points/mint：管理员给任意用户名加分（不填 to 就是给自己）
+// POST /api/points/mint：管理员给任意用户名加分或扣分（不填 to 就是给自己；amount 为负数表示扣分）
 async function apiPointsMint(request, response)
 {
     if(!db)
@@ -1298,7 +1963,10 @@ async function apiPointsMint(request, response)
         return
 
     if(account.role !== 'admin')
+    {
+        logAdminAction(account.username, 'denied', '/api/points/mint', 0, 0, getClientIp(request))
         return sendJson(response, 403, { error: 'forbidden' })
+    }
 
     const body = await readJsonBody(request)
     const rawTarget = String((body && body.to) || '').trim()
@@ -1310,10 +1978,31 @@ async function apiPointsMint(request, response)
     if(!target)
         return sendJson(response, 404, { error: 'notRegistered' })
 
-    if(!Number.isFinite(amount) || amount <= 0 || amount > MAX_POINTS)
+    // 管理员加分 / 扣分：正数为加，负数为扣；绝对值不设上限（受 JS 安全整数限制）
+    if(!Number.isSafeInteger(amount))
         return sendJson(response, 400, { error: 'amount' })
 
+    // 0 分：只确认操作，不改余额也不写流水
+    if(amount === 0)
+    {
+        ensureWallet(target.username)
+        const wallet = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(target.username)
+        const balance = Math.max(0, wallet ? wallet.balance : 0)
+
+        return sendJson(response, 200, {
+            ok: true,
+            amount,
+            balance,
+            target,
+            self: target.username === account.username,
+            action: 'mint',
+        })
+    }
+
+    const isDeduct = amount < 0
+    const absAmount = Math.abs(amount)
     let balance
+    const ip = getClientIp(request)
 
     try
     {
@@ -1322,32 +2011,50 @@ async function apiPointsMint(request, response)
             ensureWallet(target.username)
 
             const receiver = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(target.username)
-            const next = Math.max(0, receiver ? receiver.balance : 0) + amount
+            const current = Math.max(0, receiver ? receiver.balance : 0)
+            const next = isDeduct ? current - absAmount : current + absAmount
+
+            // 不允许扣成负数
+            if(next < 0)
+            {
+                const error = new Error('insufficient')
+                error.code = 'insufficient'
+                throw error
+            }
+
             const now = Date.now()
 
             db.prepare('UPDATE wallets SET balance = ?, updated_at = ? WHERE username = ?')
                 .run(next, now, target.username)
             db.prepare(`
                 INSERT INTO point_ledger (at, kind, from_username, to_username, amount, balance_after)
-                VALUES (?, 'mint', ?, ?, ?, ?)
-            `).run(now, account.username, target.username, amount, next)
+                VALUES (?, ?, ?, ?, ?, ?)
+            `).run(now, isDeduct ? 'deduct' : 'mint', account.username, target.username, absAmount, next)
+            db.prepare(`
+                INSERT INTO admin_audit (at, actor, action, target, amount, balance_after, ip)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            `).run(now, account.username, isDeduct ? 'deduct' : 'mint', target.username, absAmount, next, ip)
 
             return next
         })
     }
     catch(error)
     {
+        if(error && error.code === 'insufficient')
+            return sendJson(response, 400, { error: 'insufficient' })
+
         console.error('加分失败：', error)
         return sendJson(response, 500, { error: 'server' })
     }
 
     notifyMultiplayer([ target.username ])
 
-    console.log(`✨ [admin] ${account.nickname} → ${target.name} +${amount}（余额 ${balance}）`)
+    console.log(`✨ [admin] ${account.nickname} → ${target.name} ${isDeduct ? '-' : '+'}${absAmount}（余额 ${balance}）`)
 
     sendJson(response, 200, {
         ok: true,
-        amount,
+        amount: absAmount,
+        action: isDeduct ? 'deduct' : 'mint',
         balance,
         target,
         self: target.username === account.username,
@@ -1402,7 +2109,7 @@ async function apiAdvisor(request, response)
         return sendJson(response, 503, { error: 'noKey', message: '服务器还没配置 DEEPSEEK_API_KEY，基地 AI 暂时无法应答。' })
 
     // 粗粒度限流：同一 IP 提问太快就挡一下，免得手滑连点烧钱
-    const ip = request.socket.remoteAddress || 'unknown'
+    const ip = getClientIp(request)
     const now = Date.now()
 
     if(now - (advisorLast.get(ip) || 0) < ADVISOR_MIN_INTERVAL)
@@ -1481,6 +2188,13 @@ function handleRequest(request, response)
         pathname = ''
     }
 
+    // 人机验证：发题 / 交卷（登录、注册前先过这道）
+    if(request.method === 'POST' && pathname === '/api/verify/challenge')
+        return route(apiVerifyChallenge)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/verify/answer')
+        return route(apiVerifyAnswer)(request, response)
+
     if(request.method === 'POST' && pathname === '/api/register')
         return route(apiRegister)(request, response)
 
@@ -1490,8 +2204,29 @@ function handleRequest(request, response)
     if(request.method === 'POST' && pathname === '/api/progress')
         return route(apiSaveProgress)(request, response)
 
+    if(request.method === 'POST' && pathname === '/api/logout')
+        return route(apiLogout)(request, response)
+
+    // 账号资料：改名 / 改密码（都要验证当前密码）
+    if(request.method === 'POST' && pathname === '/api/account/nickname')
+        return route(apiChangeNickname)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/account/password')
+        return route(apiChangePassword)(request, response)
+
     if(request.method === 'GET' && pathname === '/api/me')
         return route(apiMe)(request, response)
+
+    // 管理员操作审计
+    if(request.method === 'GET' && pathname === '/api/admin/audit')
+        return route(apiAdminAudit)(request, response)
+
+    // 登录异常 IP 黑名单（仅管理员）
+    if(request.method === 'GET' && pathname === '/api/admin/blacklist')
+        return route(apiAdminBlacklist)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/admin/blacklist/remove')
+        return route(apiAdminUnblock)(request, response)
 
     // 积分：账号就是积分账户，余额与流水都存在这个库里
     if(request.method === 'GET' && pathname === '/api/points')
@@ -1537,8 +2272,24 @@ setInterval(() =>
                 loginFails.delete(key)
 
         for(const [ ip, list ] of loginIpFails)
-            if(!pruneTimes(list, now, LOGIN_IP_FAIL_WINDOW).length)
+        {
+            const fresh = list.filter((time) => now - time < IP_BLACKLIST_WINDOW)
+
+            if(fresh.length)
+                loginIpFails.set(ip, fresh)
+            else
                 loginIpFails.delete(ip)
+        }
+
+        for(const [ username, list ] of transferLog)
+        {
+            const fresh = list.filter((time) => now - time < TRANSFER_WINDOW)
+
+            if(fresh.length)
+                transferLog.set(username, fresh)
+            else
+                transferLog.delete(username)
+        }
 
         for(const [ ip, list ] of registerIpLog)
         {
