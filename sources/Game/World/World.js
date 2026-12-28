@@ -28,13 +28,12 @@ import { Lanterns } from './Lanterns.js'
 import { Fences } from './Fences.js'
 import { Benches } from './Benches.js'
 import { Scenery } from './Scenery.js'
-import { Spiderman } from './Spiderman.js'
-import { Dog } from './Dog.js'
 import { PandoraFence } from './PandoraFence.js'
 import { Territory } from './Territory.js'
 import { Boats } from './Boats.js'
 import { COMMAND_BASE_CONFIG } from './commandBaseConfig.js'
 import { Agent } from './Agent.js'
+import { staticBatch } from './StaticBatch.js'
 
 export class World
 {
@@ -102,6 +101,10 @@ export class World
 
             // 可驾驶的船：必须在 floor（要读地形顶点算水深）以及 player / interactivePoints / map 都建好之后
             this.boats = new Boats()
+
+            // 静态场景合批：把几百个独立小 mesh 按材质合并，大幅降低 draw call
+            if(this.game.scene)
+                this.staticBatchResult = staticBatch(this.game.scene)
         }
         else if(step === 2)
         {
@@ -131,8 +134,6 @@ export class World
             [ 'characterModelMoon', `character/moon-man-rigged.glb${cb}`, 'gltf' ],
             [ 'vehicle', `vehicle/revuelto${suffix}.glb${cb}`, 'gltf' ],
             [ 'areasModel', `areas/areas${suffix}.glb${cb}`, 'gltf' ],
-            [ 'spidermanModel', `spiderman/spiderman${suffix}.glb${cb}`, 'gltf' ],
-            [ 'dogModel', `dog/dog${suffix}.glb${cb}`, 'gltf' ],
         ]).then((resources) =>
         {
             this.game.resources = { ...resources, ...this.game.resources }
@@ -144,12 +145,8 @@ export class World
             if(resources.characterModelMoon && this.game.character)
                 this.game.character.setModel(resources.characterModelMoon)
 
-            // 纯装饰模型：资源到位再建，失败就不出现，不影响玩法
-            if(resources.spidermanModel && !this.spiderman)
-                this.spiderman = new Spiderman()
-
-            if(resources.dogModel && !this.dog)
-                this.dog = new Dog()
+            // 蜘蛛侠 / 柯基：交给 Game.loadLateResources 在连上服务器后加载
+            // （这里再加载一遍会重复下载与解析，实测会压住 WS open 回调）
 
             if(this.visualVehicle && this.visualVehicle.__progressiveStub)
                 this.visualVehicle = new VisualVehicle(resources.vehicle.scene)
