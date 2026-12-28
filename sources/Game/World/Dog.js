@@ -1,19 +1,22 @@
 import * as THREE from 'three/webgpu'
 import { Game } from '../Game.js'
+import { Player } from '../Player.js'
 import { InteractivePoints } from '../InteractivePoints.js'
 import { smallestAngle } from '../utilities/maths.js'
 
 /**
- * 边境牧羊犬「阿牧」（混元3D 生成，scripts 后处理后导出为 static/dog/dog.glb）
+ * 边境牧羊犬「阿牧」（混元3D 生成，scripts/rig_dog.py 绑定骨骼与动画后导出 static/dog/dog.glb）
  * 摆在唐一琳的竹子围栏地盘里，纯视觉、不参与物理。
  *
- * 模型本身是没有任何骨骼的单网格（skins: 0 / animations: []），
- * 所以这里不靠骨骼动画，而是用「程序化动作」让它看起来是活的：
- *   - 呼吸起伏 / 走动时上下颠 + 左右摆 + 前倾（idle → walk → run 三档幅度）
- *   - 在 HOME 附近随机巡逻，跑/走速度不同，偶尔坐下
- *   - 玩家靠近就停下、转头看人、冒一句问候
- *   - 头顶气泡显示它说的话；按 Q 打开对话框，后端转发 DeepSeek 生成回答，
- *     再用浏览器 speechSynthesis 念出来（狼/狗腔调靠 pitch 抬高 + 语速加快）
+ * 模型带骨骼：21 根关节 + 6 个动画剪辑（Idle / Walk / Run / Sit / Jump / Stand），
+ * 由 AnimationMixer 按状态交叉淡入切换，走路/跑步的播放速度跟随移动速度，
+ * 所以腿和尾巴是真的在动。行为逻辑仍是巡逻 → 靠近玩家停下看人 → 偶尔坐下。
+ * 头顶气泡显示它说的话；按 Q 打开对话框，后端转发 DeepSeek 生成回答，
+ * 再用浏览器 speechSynthesis 念出来（狼/狗腔调靠 pitch 抬高 + 语速加快）
+ *
+ * 随时按 K 可以接管：AI 停摆，WASD 带着它走/跑（Shift 加速），空格跳，T 站起来（后腿直立），
+ * 镜头跟着狗走，再按 K 放开。
+ * 接管时人和车都会先停下（开车时车原地冻住），放开后人就站在狗旁边。
  */
 
 const HOME = { x: 51, z: -4.8 }
@@ -23,6 +26,17 @@ const WALK_SPEED = 1.15
 const RUN_SPEED = 3.2
 const PLAYER_NEAR_DISTANCE = 3.2
 const PLAYER_NOTICE_DISTANCE = 12
+
+// 手动控制（按 K 接管）：默认走路，按住 Shift 或 Z 才跑
+const CONTROL_WALK_SPEED = 1.5
+const CONTROL_RUN_SPEED = 4.6
+const CONTROL_SPEED_EASING = 8
+const CONTROL_ROTATION_EASING = 9
+
+// 跳跃：初速度和重力让滞空时间和 Jump 剪辑（22 帧 @30fps ≈ 0.73s）对齐
+const JUMP_VELOCITY = 4.6
+const JUMP_GRAVITY = 13
+const JUMP_CLIP_SPEED = 1
 
 const GREETINGS = [
     '汪！是你呀，我一直在围栏这儿守着。',
@@ -51,6 +65,19 @@ export class Dog
 
         this.bubbleVisibleUntil = 0
 
+        // 手动控制：按 K 接管期间 AI 完全停摆，由玩家带着跑
+        this.controlled = false
+        this.controlSpeed = 0
+        this.defaultRadiusEdges = null
+        this.interactivePointBaseScale = null
+        // 跳跃 / 站起来（只在手动控制时触发）
+        this.airborne = false
+        this.verticalVelocity = 0
+        this.jumpHeld = false
+        this.standing = false
+        // 巡逻中心：被玩家带到别处之后，就以新位置为家，不再自己跑回围栏
+        this.home = { x: HOME.x, z: HOME.z }
+
         this.chat = {
             messages: [],
             busy: false,
@@ -60,6 +87,7 @@ export class Dog
         this.setModel()
         this.setBubble()
         this.setInteraction()
+        this.setControlInputs()
         this.setChat()
 
         this.game.ticker.events.on('tick', () =>
@@ -99,9 +127,109 @@ export class Dog
 
         this.model = model
 
+        // 骨骼动画：4 个剪辑按状态交叉淡入切换
+        const clips = this.game.resources.dogModel.animations || []
+
+        if(clips.length)
+        {
+            this.mixer = new THREE.AnimationMixer(model)
+            this.actions = {}
+
+            for(const clip of clips)
+            {
+                const action = this.mixer.clipAction(clip)
+
+                // 坐下和跳跃都是一次性动作，播完停在最后一帧
+                if(clip.name === 'Sit' || clip.name === 'Jump')
+                {
+                    action.setLoop(THREE.LoopOnce, 1)
+                    action.clampWhenFinished = true
+                }
+
+                this.actions[clip.name] = action
+            }
+
+            this.currentActionName = null
+            this.playAnimation('Idle', 0)
+        }
+
         this.game.objects.add({
             model: this.root
         })
+    }
+
+    /**
+     * 切换动画剪辑（交叉淡入，避免动作突变）
+     */
+    playAnimation(name, fade = 0.25, restart = false)
+    {
+        if(!this.actions)
+            return
+
+        const next = this.actions[name]
+
+        if(!next || (this.currentActionName === name && !restart))
+            return
+
+        const previous = this.currentActionName ? this.actions[this.currentActionName] : null
+
+        next.reset()
+        next.enabled = true
+        next.setEffectiveWeight(1)
+        next.play()
+
+        if(previous && previous !== next && fade > 0)
+            previous.crossFadeTo(next, fade, false)
+        else if(previous && previous !== next)
+            previous.stop()
+
+        this.currentActionName = name
+        this.currentAction = next
+    }
+
+    /**
+     * 按状态挑动画，并让播放速度和移动速度匹配（避免脚在地上打滑）
+     */
+    updateAnimation(delta, elapsed)
+    {
+        if(!this.mixer)
+            return
+
+        const sitting = this.sitUntil > elapsed
+
+        let name = 'Idle'
+
+        if(this.airborne)
+            name = 'Jump'
+        else if(this.standing)
+            name = 'Stand'
+        else if(sitting)
+            name = 'Sit'
+        else if(this.speed > 2)
+            name = 'Run'
+        else if(this.speed > 0.05)
+            name = 'Walk'
+
+        this.playAnimation(name, name === 'Stand' ? 0.45 : 0.25)
+
+        if(this.currentAction)
+        {
+            if(name === 'Walk')
+                this.currentAction.timeScale = Math.min(1.7, Math.max(0.65, this.speed / WALK_SPEED))
+            else if(name === 'Run')
+                this.currentAction.timeScale = Math.min(1.5, Math.max(0.75, this.speed / RUN_SPEED))
+            else if(name === 'Jump')
+                this.currentAction.timeScale = JUMP_CLIP_SPEED
+            else
+                this.currentAction.timeScale = 1
+        }
+
+        // 身体容器保持中性，动作全部交给骨骼动画
+        this.body.position.y = 0
+        this.body.rotation.x += (0 - this.body.rotation.x) * 0.12
+        this.body.rotation.z += (0 - this.body.rotation.z) * 0.12
+
+        this.mixer.update(delta)
     }
 
     /**
@@ -298,6 +426,218 @@ export class Dog
     }
 
     /**
+     * 按 K 接管 / 放开阿牧（走路、开车时都能按）
+     */
+    setControlInputs()
+    {
+        this.game.inputs.addActions([
+            { name: 'dogToggle', categories: [ 'walking', 'wandering' ], keys: [ 'Keyboard.KeyK' ] },
+            // 跑：除了 Shift 再给一个 Z，输入法抢走 Shift（切中英文）时也能跑
+            { name: 'dogRun', categories: [ 'walking' ], keys: [ 'Keyboard.KeyZ' ] },
+            // 站起来（后腿直立）：T
+            { name: 'dogStand', categories: [ 'walking' ], keys: [ 'Keyboard.KeyT' ] },
+        ])
+
+        this.game.inputs.events.on('dogToggle', (action) =>
+        {
+            if(action.active)
+                this.toggleControl()
+        })
+
+        this.game.inputs.events.on('dogStand', (action) =>
+        {
+            if(!action.active || !this.controlled)
+                return
+
+            // 腾空时不能站，落地后再按
+            if(this.airborne)
+                return
+
+            this.standing = !this.standing
+        })
+    }
+
+    toggleControl()
+    {
+        if(this.controlled)
+            this.releaseControl()
+        else
+            this.takeControl()
+    }
+
+    takeControl()
+    {
+        const character = this.game.character
+        const player = this.game.player
+        const inputs = this.game.inputs
+
+        if(!this.ready || !player)
+            return
+
+        // 开船时不做（先按 G 上岸），免得船开到一半没人管
+        if(player.mode === Player.MODE_BOAT)
+        {
+            this.showControlNotification('🐕 先上岸再控制阿牧', '按 G 下船', 2.5, 'dogControlBoat')
+            return
+        }
+
+        this.controlled = true
+        this.controlSpeed = 0
+        this.speed = 0
+        this.target = null
+        this.sitUntil = 0
+        this.state = 'idle'
+        this.standing = false
+        this.airborne = false
+        this.verticalVelocity = 0
+        this.jumpHeld = true // 接管瞬间如果还按着空格，等松开再跳
+
+        if(character?.active)
+        {
+            // 正在走路：人先收起来，退出控制时再放到狗身边
+            character.deactivate()
+        }
+        else
+        {
+            // 正在开车：车原地冻住（和下车时一样），方向盘交给狗
+            this.game.physicalVehicle.deactivate()
+        }
+
+        // 车/人都交出去了，玩家状态锁住，WASD 只驱动狗
+        player.state = Player.STATE_LOCKED
+        inputs.filters.clear()
+        inputs.filters.add('walking')
+
+        // 相机焦点交给狗（对准狗身子中间，不是脚底），并把镜头拉近（狗比车小得多）
+        this.game.view.focusPoint.isTracking = true
+        this.game.view.focusPoint.trackedPosition.set(this.root.position.x, this.root.position.y + 0.6, this.root.position.z)
+
+        // 「和边牧说话」的标签是按世界尺寸画的，镜头贴近狗时会占满屏幕，接管期间整体缩小
+        if(this.interactivePoint?.group && !this.interactivePointBaseScale)
+            this.interactivePointBaseScale = this.interactivePoint.group.scale.x
+
+        this.updateControlLabelScale()
+
+        if(!this.defaultRadiusEdges)
+        {
+            this.defaultRadiusEdges = { ...this.game.view.spherical.radius.edges }
+            this.game.view.spherical.radius.edges.min = 5
+            this.game.view.spherical.radius.edges.max = 12
+        }
+
+        this.showBubble('（换你带我走！）', 4)
+        this.showControlNotification('🐕 现在你来控制阿牧', 'WASD 走 · 按住 Shift 或 Z 跑 · 空格跳 · T 站起来 · 按 K 放开', 5.5, 'dogControlTake')
+    }
+
+    releaseControl()
+    {
+        if(!this.controlled)
+            return
+
+        this.controlled = false
+        this.controlSpeed = 0
+        this.speed = 0
+        this.state = 'idle'
+        this.target = null
+        this.sitUntil = 0
+        this.nextThinkAt = this.game.ticker.elapsed + 1.5
+
+        // 跳/站都收掉，落回地面再交还给 AI
+        this.standing = false
+        this.jumpHeld = false
+
+        if(this.airborne)
+        {
+            this.airborne = false
+            this.verticalVelocity = 0
+
+            const ground = this.getGroundHeight(this.root.position.x, this.root.position.z)
+
+            if(ground !== null)
+                this.root.position.y = ground
+        }
+
+        // 镜头还原
+        if(this.defaultRadiusEdges)
+        {
+            this.game.view.spherical.radius.edges.min = this.defaultRadiusEdges.min
+            this.game.view.spherical.radius.edges.max = this.defaultRadiusEdges.max
+            this.defaultRadiusEdges = null
+        }
+
+        // 互动标签恢复原尺寸
+        if(this.interactivePoint?.group && this.interactivePointBaseScale)
+        {
+            this.interactivePoint.group.scale.setScalar(this.interactivePointBaseScale)
+            this.interactivePointBaseScale = null
+        }
+
+        // 人放到狗侧面站好（脚下要有地，别掉水里）
+        const sideX = Math.cos(this.facing)
+        const sideZ = - Math.sin(this.facing)
+        const x = this.root.position.x + sideX * 0.9
+        const z = this.root.position.z + sideZ * 0.9
+        const ground = this.getGroundHeight(x, z)
+        const waterLevel = this.game.water ? this.game.water.surfaceElevation : - 0.3
+        const isGroundValid = ground !== null && ground > waterLevel + 0.05
+
+        const standPosition = new THREE.Vector3(
+            isGroundValid ? x : this.root.position.x,
+            (isGroundValid ? ground : this.root.position.y) + 0.9, // 胶囊半高 0.6 + 半径 0.3
+            isGroundValid ? z : this.root.position.z
+        )
+
+        this.game.character?.activateAt(standPosition, this.facing)
+
+        // 以后就在被放下的地方巡逻，不用跑回竹子围栏
+        this.home.x = this.root.position.x
+        this.home.z = this.root.position.z
+
+        this.showBubble('汪！（我自己溜达去啦）', 4)
+        this.showControlNotification('🐕 阿牧交还给自己', '按 K 可以再控制它', 3, 'dogControlRelease')
+    }
+
+    /**
+     * 控制狗时镜头离得近，「和边牧说话」这串标签按距离缩小，免得糊住整屏
+     */
+    updateControlLabelScale()
+    {
+        const point = this.interactivePoint
+
+        if(!point?.group)
+            return
+
+        if(!this.interactivePointBaseScale)
+            this.interactivePointBaseScale = point.group.scale.x
+
+        const distance = this.game.view.camera.position.distanceTo(this.root.position)
+        const ratio = Math.min(1, Math.max(0.1, distance / 38))
+
+        point.group.scale.setScalar(this.interactivePointBaseScale * ratio)
+    }
+
+    showControlNotification(title, description, duration = 3, id = 'dogControl')
+    {
+        if(!this.game.notifications)
+            return
+
+        this.game.notifications.show(
+            /* html */`
+                <div class="top">
+                    <div class="title">${title}</div>
+                </div>
+                <div class="bottom">
+                    <div class="description">${description}</div>
+                </div>
+            `,
+            '',
+            duration,
+            null,
+            id
+        )
+    }
+
+    /**
      * 对话框
      */
     setChat()
@@ -477,8 +817,8 @@ export class Dog
         {
             const angle = Math.random() * Math.PI * 2
             const radius = 2 + Math.random() * WANDER_RADIUS
-            const x = HOME.x + Math.cos(angle) * radius
-            const z = HOME.z + Math.sin(angle) * radius
+            const x = this.home.x + Math.cos(angle) * radius
+            const z = this.home.z + Math.sin(angle) * radius
 
             if(x < TERRITORY.minX + 4 || x > TERRITORY.maxX - 4 || z < TERRITORY.minZ + 4 || z > TERRITORY.maxZ - 4)
                 continue
@@ -578,40 +918,168 @@ export class Dog
         root.rotation.y = this.facing
 
         // 贴地（限频，别每帧都打射线）
-        this.groundTimer -= delta
+        this.stickToGround(delta)
+    }
 
-        if(this.groundTimer <= 0)
+    /**
+     * 手动控制：方向按相机算，跑起来自动切 Walk/Run，落点是水就不许过去
+     */
+    updateControlledMovement(delta)
+    {
+        const actions = this.game.inputs.actions
+        const root = this.root
+
+        let inputX = 0
+        let inputY = 0
+
+        if(actions.get('characterForward')?.active)
+            inputY += 1
+        if(actions.get('characterBackward')?.active)
+            inputY -= 1
+        if(actions.get('characterRight')?.active)
+            inputX += 1
+        if(actions.get('characterLeft')?.active)
+            inputX -= 1
+
+        // 手柄摇杆也一起用
+        const joystick = this.game.inputs.gamepad.joysticks.left
+
+        if(inputX === 0 && inputY === 0 && joystick.active)
         {
-            this.groundTimer = 0.2
+            inputX = joystick.safeX
+            inputY = - joystick.safeY
+        }
+
+        const inputLength = Math.hypot(inputX, inputY)
+        let direction = null
+        let targetSpeed = 0
+
+        if(inputLength > 0.01)
+        {
+            const theta = this.game.view.spherical.theta
+            const forwardX = - Math.sin(theta)
+            const forwardZ = - Math.cos(theta)
+            const rightX = Math.cos(theta)
+            const rightZ = - Math.sin(theta)
+
+            const dirX = forwardX * (inputY / inputLength) + rightX * (inputX / inputLength)
+            const dirZ = forwardZ * (inputY / inputLength) + rightZ * (inputX / inputLength)
+            const dirLength = Math.hypot(dirX, dirZ)
+
+            if(dirLength > 0.0001)
+            {
+                direction = { x: dirX / dirLength, z: dirZ / dirLength }
+
+                const isRunning = actions.get('characterBoost')?.active || actions.get('dogRun')?.active
+                targetSpeed = isRunning ? CONTROL_RUN_SPEED : CONTROL_WALK_SPEED
+                targetSpeed *= Math.min(1, inputLength)
+            }
+        }
+
+        /**
+         * 速度与朝向
+         */
+        this.controlSpeed += (targetSpeed - this.controlSpeed) * Math.min(1, delta * CONTROL_SPEED_EASING)
+
+        if(this.controlSpeed < 0.02)
+            this.controlSpeed = 0
+
+        if(direction)
+        {
+            const targetFacing = Math.atan2(direction.x, direction.z)
+            this.facing += smallestAngle(this.facing, targetFacing) * Math.min(1, delta * CONTROL_ROTATION_EASING)
+        }
+
+        /**
+         * 站起来 / 跳跃：站起来时一按方向键就自动放下前腿
+         */
+        if(this.standing && (inputLength > 0.01 || this.airborne))
+            this.standing = false
+
+        const jumpActive = actions.get('characterJump')?.active === true
+
+        if(jumpActive && !this.jumpHeld && !this.airborne)
+        {
+            this.standing = false
+            this.airborne = true
+            this.verticalVelocity = JUMP_VELOCITY
+            this.playAnimation('Jump', 0.08, true)
+        }
+
+        this.jumpHeld = jumpActive
+
+        /**
+         * 位移（先探一下落点，狗不会游泳）
+         */
+        if(direction && this.controlSpeed > 0)
+        {
+            const step = this.controlSpeed * delta
+            const nextX = root.position.x + direction.x * step
+            const nextZ = root.position.z + direction.z * step
+            const ground = this.getGroundHeight(nextX, nextZ)
+            const waterLevel = this.game.water ? this.game.water.surfaceElevation : - 0.3
+
+            const isWalkable = ground !== null &&
+                ground > waterLevel + 0.05 &&
+                nextX > TERRITORY.minX && nextX < TERRITORY.maxX &&
+                nextZ > TERRITORY.minZ && nextZ < TERRITORY.maxZ
+
+            if(isWalkable)
+            {
+                root.position.x = nextX
+                root.position.z = nextZ
+            }
+            else
+            {
+                this.controlSpeed *= 0.5
+            }
+        }
+
+        /**
+         * 垂直：跳起来、落回地面
+         */
+        if(this.airborne)
+        {
+            this.verticalVelocity -= JUMP_GRAVITY * delta
+            root.position.y += this.verticalVelocity * delta
 
             const ground = this.getGroundHeight(root.position.x, root.position.z)
 
-            if(ground !== null)
-                root.position.y += (ground - root.position.y) * 0.6
+            if(ground !== null && this.verticalVelocity <= 0 && root.position.y <= ground + 0.001)
+            {
+                root.position.y = ground
+                this.airborne = false
+                this.verticalVelocity = 0
+            }
         }
+
+        root.rotation.y = this.facing
+
+        // updateAnimation 靠这个速度挑动画
+        this.speed = this.controlSpeed
+        this.state = this.controlSpeed > 0.05 ? 'walk' : 'idle'
+
+        // 镜头跟着狗走
+        this.game.view.focusPoint.isTracking = true
+        this.game.view.focusPoint.trackedPosition.set(root.position.x, root.position.y + 0.6, root.position.z)
     }
 
-    updateBody(elapsed)
+    /**
+     * 贴地（限频，别每帧都打射线）
+     */
+    stickToGround(delta)
     {
-        const speed = this.speed
-        const moving = speed > 0
-        const sitting = this.sitUntil > elapsed
+        this.groundTimer -= delta
 
-        // 呼吸 / 走路起伏
-        const bobAmplitude = speed > 2 ? 0.075 : moving ? 0.032 : 0.011
-        const bobSpeed = speed > 2 ? 14 : moving ? 8.5 : 1.7
-        const bob = Math.sin(elapsed * bobSpeed) * bobAmplitude
+        if(this.groundTimer > 0)
+            return
 
-        this.body.position.y = bob - (sitting ? 0.03 : 0)
+        this.groundTimer = 0.2
 
-        // 跑起来前倾，坐下时胸口抬起
-        const lean = speed > 2 ? 0.09 : moving ? 0.03 : 0
-        const sittingLean = sitting ? - 0.16 : 0
-        this.body.rotation.x += ((lean + sittingLean) - this.body.rotation.x) * 0.12
+        const ground = this.getGroundHeight(this.root.position.x, this.root.position.z)
 
-        // 走动时左右轻摆，静止时只有一点点
-        const sway = speed > 2 ? 0.05 : moving ? 0.028 : 0.008
-        this.body.rotation.z = Math.sin(elapsed * bobSpeed * 0.5) * sway
+        if(ground !== null)
+            this.root.position.y += (ground - this.root.position.y) * 0.6
     }
 
     updatePoint(elapsed)
@@ -654,8 +1122,18 @@ export class Dog
 
         if(this.ready)
         {
-            this.updateMovement(delta, elapsed)
-            this.updateBody(elapsed)
+            if(this.controlled)
+                this.updateControlledMovement(delta)
+            else
+                this.updateMovement(delta, elapsed)
+
+            if(!this.airborne)
+                this.stickToGround(delta)
+
+            if(this.controlled)
+                this.updateControlLabelScale()
+
+            this.updateAnimation(delta, elapsed)
             this.updatePoint(elapsed)
         }
 
