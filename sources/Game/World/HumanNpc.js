@@ -39,6 +39,20 @@ const GREETINGS = [
 // 待机小动作：站着的时候隔一会儿换一个姿势
 const FIDGETS = [ 'armsCrossed', 'handsOnHips', 'scratchHead', 'pointAway', 'nod' ]
 
+// 玩家坐在车里时说的话：讲车、讲去哪
+const VEHICLE_LINES = [
+    '车不错。南边沙滩外面停着一艘大船，开过去看看？',
+    '按 C 下车，按 R 把车召回身边，别把车丢在荒地里。',
+    '往南边开就是外海，油门别按太狠。',
+]
+
+// 玩家走远时的告别语
+const FAREWELLS = [
+    '路上小心。',
+    '走了啊？回头见。',
+    '有事再来找我。',
+]
+
 // 往指定父节点挂一个投影网格，统一打开阴影
 function addMesh(parent, geometry, material, x = 0, y = 0, z = 0)
 {
@@ -77,6 +91,12 @@ export class HumanNpc
         this.fidget = { armL: 0, armR: 0, armRx: 0, elbowL: 0, elbowR: 0, headX: 0, headZ: 0 }
         this.fidgetAt = 4 + Math.random() * 4
         this.fidgeting = false
+
+        // 情境反应：走近/走远的告别、开车鸣笛时的回应
+        this.nearPlayer = false
+        this.farewellIndex = 0
+        this.farewellCooldown = 0
+        this.honkCooldown = 0
 
         this.setAnchor()
         this.setVisual()
@@ -647,7 +667,10 @@ export class HumanNpc
     // 轮流说话，避免连按 E 重复同一句
     talk()
     {
-        this.showLine(LINES[this.lineIndex % LINES.length])
+        // 按玩家当下的处境挑台词：在车里就聊车，走路就聊走路
+        const lines = (this.game.player && this.game.player.state === 2) ? VEHICLE_LINES : LINES
+
+        this.showLine(lines[this.lineIndex % lines.length])
         this.lineIndex++
     }
 
@@ -845,6 +868,31 @@ export class HumanNpc
         {
             this.fidgetAt = elapsed + 8 + Math.random() * 7
             this.playFidget(FIDGETS[Math.floor(Math.random() * FIDGETS.length)])
+        }
+
+        // 走远时说一句告别（从"近"翻成"远"的那一下触发，带冷却）
+        this.farewellCooldown = Math.max(0, this.farewellCooldown - delta)
+        this.honkCooldown = Math.max(0, this.honkCooldown - delta)
+
+        const near = distance < 9
+
+        if(this.nearPlayer && !near && this.farewellCooldown <= 0)
+        {
+            this.farewellCooldown = 18
+            this.showLine(FAREWELLS[this.farewellIndex % FAREWELLS.length])
+            this.farewellIndex++
+        }
+
+        this.nearPlayer = near
+
+        // 开车过来按喇叭：挥手回应一句
+        const honk = this.game.inputs?.actions?.get('honk')?.active
+
+        if(honk && distance < 26 && this.honkCooldown <= 0 && !this.waving)
+        {
+            this.honkCooldown = 10
+            this.wave()
+            this.showLine('听见了听见了，别按了。')
         }
 
         // 名牌与影子
