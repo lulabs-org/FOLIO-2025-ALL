@@ -129,6 +129,8 @@ export class World
         this.game.resourcesLoader.load([
             // 角色模型最大（约 6.5MB），排在最前面先下载，下车时基本已就绪
             [ 'characterModel', `character/character${suffix}.glb${cb}`, 'gltf' ],
+            // Blender 自绑骨的星际战士（21 骨 + Walk / Run / Jump 三段动画）
+            [ 'marineModel', `player/marine.glb?v=4`, 'gltf' ],
             [ 'vehicle', `vehicle/revuelto${suffix}.glb${cb}`, 'gltf' ],
             [ 'areasModel', `areas/areas${suffix}.glb${cb}`, 'gltf' ],
             [ 'spidermanModel', `spiderman/spiderman${suffix}.glb${cb}`, 'gltf' ],
@@ -138,9 +140,9 @@ export class World
         {
             this.game.resources = { ...resources, ...this.game.resources }
 
-            // 玩家角色：模型到位后填进 Character 的占位容器
-            if(resources.characterModel && this.game.character)
-                this.game.character.setModel(resources.characterModel)
+            // 玩家角色：按设置里选的角色取模型（星际战士 / 岛屿默认角色）
+            if(this.game.character)
+                this.game.character.setModel(this.game.character.getModelResource())
 
             // 纯装饰模型：资源到位再建，失败就不出现，不影响玩法
             if(resources.spidermanModel && !this.spiderman)

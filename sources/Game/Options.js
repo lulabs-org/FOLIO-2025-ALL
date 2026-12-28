@@ -13,6 +13,7 @@ export class Options
         this.setSound()
         this.setQuality()
         this.setAgentSkin()
+        this.setCharacter()
         this.setRespawn()
         this.setReset()
         this.setRenderer()
@@ -96,6 +97,35 @@ export class Options
                 return
 
             agent.cycleSkin()
+            update()
+        })
+
+        this.game.menu.events.on('opened', update)
+
+        this.updaters.push(update)
+        update()
+    }
+
+    /**
+     * 角色切换：岛屿原住民 / 星际战士。
+     * 选择存在 Character 里（localStorage），下次进游戏沿用。
+     */
+    setCharacter()
+    {
+        const element = this.element.querySelector('.js-character')
+        const text = element.querySelector('span')
+
+        const update = () =>
+        {
+            const character = this.game.character
+            const key = character ? character.modelKey : 'marine'
+
+            text.textContent = I18n.t(key === 'marine' ? 'options.value.marine' : 'options.value.classic')
+        }
+
+        element.addEventListener('click', () =>
+        {
+            this.game.character?.cycleModel()
             update()
         })
 

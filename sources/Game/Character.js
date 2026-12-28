@@ -5,9 +5,38 @@ import { clamp, smallestAngle } from './utilities/maths.js'
 
 export class Character
 {
+    // 人形角色的目标身高（米）：胶囊体 0.3 + 0.6×2 正好按这个比例摆的
+    static TARGET_HEIGHT = 1.75
+    // 可选角色：星际战士（Blender 自绑骨，带 Walk/Run/Jump）与岛屿默认角色
+    static MODELS = ['marine', 'classic']
+    static MODEL_STORAGE_KEY = 'folio.characterModel'
+
+    // 读上次选的角色，默认星际战士
+    static loadModelKey()
+    {
+        try
+        {
+            const saved = localStorage.getItem(Character.MODEL_STORAGE_KEY)
+
+            if(Character.MODELS.includes(saved))
+                return saved
+        }
+        catch(error) {}
+
+        return 'marine'
+    }
+    // 走路类动作（互切时接相位、判断滞回用）
+    static LOCOMOTION = ['walk', 'jog', 'sprint']
+    // 降级滞回量：已在某个速度档时，要再慢这么多才降一档
+    static LOCO_HYSTERESIS = 0.5
+
     constructor()
     {
         this.game = Game.getInstance()
+
+        // 当前角色模型（'marine' 星际战士 / 'classic' 岛屿默认），设置面板可切
+        this.modelKey = Character.loadModelKey()
+        this.currentModelResource = null
 
         // State
         this.active = false
@@ -78,14 +107,57 @@ export class Character
             return
 
         this.modelApplied = true
+        this.currentModelResource = resource
 
         const model = resource.scene
+        const isCustomModel = resource === this.game.resources.playerModel
+
+        // 自定义模型（混元生成）正面朝 -Z，补偿 180°；
+        // 有骨骼动画时直接播动画，没有才退回程序化姿态
+        if(isCustomModel)
+        {
+            model.rotation.y = Math.PI
+            this.proceduralPose = (resource.animations || []).length === 0
+            this.stepPhase = 0
+
+            // 拿到的是没绑骨的旧模型时，早点在控制台报出来，别让人以为是动画坏了
+            if(this.proceduralPose)
+                console.warn('[character] 玩家模型没有骨骼动画，已退回程序化姿态（多半是旧缓存）')
+        }
+
+        /**
+         * 尺寸归一化：胶囊体按 1.8 米的人做的（半径 0.3 + 半高 0.6），
+         * 但外部绑骨的模型不一定按这个比例（这只星际战士量出来只有 1.03 米，摆进世界会像个玩偶）。
+         * 模型原点在脚底，所以直接按包围盒高度换算缩放，脚不会离地。
+         */
+        const bounds = new THREE.Box3().setFromObject(model)
+        const modelHeight = bounds.max.y - bounds.min.y
+
+        if(modelHeight > 0.01 && (modelHeight < Character.TARGET_HEIGHT * 0.8 || modelHeight > Character.TARGET_HEIGHT * 1.2))
+        {
+            const scale = Character.TARGET_HEIGHT / modelHeight
+            model.scale.setScalar(scale)
+            console.info(`[character] 模型高度 ${modelHeight.toFixed(2)} m，已缩放到 ${Character.TARGET_HEIGHT} m（×${scale.toFixed(2)}）`)
+        }
 
         // Prevent wrong culling with skinned meshes
         model.traverse((child) =>
         {
             if(child.isMesh)
                 child.frustumCulled = false
+        })
+
+        // 材质名必须唯一：Materials 按名字缓存实例，GLB 里的槽默认叫 Material_0，
+        // 撞上别的模型就会共用同一份材质（贴图直接错乱）
+        model.traverse((child) =>
+        {
+            if(!child.isMesh || !child.material)
+                return
+
+            const materials = Array.isArray(child.material) ? child.material : [ child.material ]
+
+            for(const material of materials)
+                material.name = 'characterSkin'
         })
 
         // 模型是后加进容器的，objects.add 当时只看到空容器，
@@ -101,13 +173,75 @@ export class Character
             }
         })
 
-        this.modelGroup.add(model)
+        // 单独一层姿态容器：自定义模型没有骨骼时，用它做程序化跑动
+        this.poseGroup = new THREE.Group()
+        this.poseGroup.add(model)
+        this.modelGroup.add(this.poseGroup)
 
         this.setAnimations(resource)
 
         // 模型到位时如果人已经下车了，补上待机动作
         if(this.active)
             this.setAnimation('idle')
+    }
+
+    /**
+     * 运行时换角色（设置面板里切换）：先把旧模型和旧动作拆干净，
+     * 再走一遍 setModel —— setModel 自己带 modelApplied 闸门，不清就换不动。
+     */
+    swapModel(resource)
+    {
+        if(!resource || resource === this.currentModelResource)
+            return
+
+        if(this.poseGroup)
+        {
+            this.poseGroup.removeFromParent()
+            this.poseGroup = null
+        }
+
+        if(this.mixer)
+        {
+            this.mixer.stopAllAction()
+            this.mixer = null
+        }
+
+        this.animations = {}
+        this.current = null
+        this.modelApplied = false
+        this.proceduralPose = false
+        this.currentModelResource = null
+
+        this.setModel(resource)
+    }
+
+    // 某个角色键对应的资源：marine = 星际战士，其余回落到默认角色
+    getModelResource(key = this.modelKey)
+    {
+        const resources = this.game.resources || {}
+
+        if(key === 'marine' && resources.marineModel)
+            return resources.marineModel
+
+        return resources.characterModel || resources.playerModel || null
+    }
+
+    cycleModel()
+    {
+        this.setModelKey(this.modelKey === 'marine' ? 'classic' : 'marine')
+    }
+
+    setModelKey(key)
+    {
+        this.modelKey = key
+
+        try
+        {
+            localStorage.setItem(Character.MODEL_STORAGE_KEY, key)
+        }
+        catch(error) {}
+
+        this.swapModel(this.getModelResource(key))
     }
 
     setPhysical()
@@ -147,15 +281,19 @@ export class Character
 
         this.mixer = new THREE.AnimationMixer(resource.scene)
 
-        // Clip names from the Universal Animation Library
+        /**
+         * 每个槽位按顺序找第一个存在的片段：
+         * 默认角色是 Universal Animation Library 的命名（Idle_Loop / Walk_Loop …），
+         * 自己绑骨的模型（static/player/marine.glb）只有 Walk / Run / Jump 三条。
+         */
         this.clipNames = {
-            idle: 'Idle_Loop',
-            walk: 'Walk_Loop',
-            jog: 'Jog_Fwd_Loop',
-            sprint: 'Sprint_Loop',
-            jumpStart: 'Jump_Start',
-            jumpLoop: 'Jump_Loop',
-            jumpLand: 'Jump_Land'
+            idle: [ 'Idle_Loop', 'Idle' ],
+            walk: [ 'Walk_Loop', 'Walk' ],
+            jog: [ 'Jog_Fwd_Loop', 'Jog', 'Run' ],
+            sprint: [ 'Sprint_Loop', 'Sprint', 'Run' ],
+            jumpStart: [ 'Jump_Start', 'Jump' ],
+            jumpLoop: [ 'Jump_Loop' ],
+            jumpLand: [ 'Jump_Land' ]
         }
 
         this.referenceSpeeds = {
@@ -168,7 +306,9 @@ export class Character
 
         for(const name in this.clipNames)
         {
-            const clip = THREE.AnimationClip.findByName(resource.animations, this.clipNames[name])
+            const clip = this.clipNames[name]
+                .map((clipName) => THREE.AnimationClip.findByName(resource.animations, clipName))
+                .find(Boolean)
 
             if(! clip)
                 continue
@@ -176,6 +316,18 @@ export class Character
             const action = this.mixer.clipAction(clip)
             action.__name = name
             this.animations[name] = action
+        }
+
+        /**
+         * 没有待机片段时补一条空动作。不补的话 setAnimation('idle') 会直接返回，
+         * 上一个走路动作永远不淡出——人停下还在原地迈腿。
+         * 空动作没有任何轨道，播放后骨架自然回到绑定姿态（我们绑的就是站立持枪姿态）。
+         */
+        if(! this.animations.idle)
+        {
+            const action = this.mixer.clipAction(new THREE.AnimationClip('Idle_Empty', 1, []))
+            action.__name = 'idle'
+            this.animations.idle = action
         }
 
         this.mixer.addEventListener('finished', (event) =>
@@ -351,11 +503,23 @@ export class Character
 
     setAnimation(name, options = {})
     {
-        if(this.current === name || ! this.animations[name])
+        /**
+         * 自制模型只有一条整段 Jump，没有 Jump_Loop / Jump_Land 这两截。
+         * 这种时候不能干等着：退化成走路/待机，否则人会卡在跳跃最后一帧（落地后原地定格）。
+         */
+        if(! this.animations[name])
+        {
+            if(name === 'jumpLoop' || name === 'jumpLand')
+                this.updateLocomotion()
+
+            return
+        }
+
+        if(this.current === name)
             return
 
         const action = this.animations[name]
-        const previousAction = this.animations[this.current]
+        const previous = this.animations[this.current]
         const loop = typeof options.loop !== 'undefined' ? options.loop : true
         const fade = typeof options.fade !== 'undefined' ? options.fade : 0.2
         const timeScale = typeof options.timeScale !== 'undefined' ? options.timeScale : 1
@@ -365,11 +529,42 @@ export class Character
         action.clampWhenFinished = ! loop
         action.timeScale = timeScale
         action.setEffectiveWeight(1)
+
+        /**
+         * 走路 ↔ 跑步互切时把循环相位接上。
+         * reset() 会把时间归零，速度在阈值附近抖一下就等于每切一次都从第 0 帧重新起步，
+         * 画面上就是“一顿一顿、像定格”。按归一化相位映射到新片段同一进度。
+         */
+        if(previous && previous !== action && Character.LOCOMOTION.includes(name) && Character.LOCOMOTION.includes(this.current))
+        {
+            const previousClip = previous.getClip()
+            const duration = action.getClip().duration
+
+            if(previousClip.duration > 0 && duration > 0)
+                action.time = (previous.time / previousClip.duration) * duration % duration
+        }
+
         action.fadeIn(fade)
         action.play()
 
-        if(previousAction)
-            previousAction.fadeOut(fade)
+        /**
+         * 把所有其它还带权重的动作一起清掉，不能只淡出 previousAction。
+         * 跳跃那类 clampWhenFinished 的动作播完会停在最后一帧、权重一直是 1，
+         * 而且此时它是 paused 状态，光靠 fadeOut 清不掉——结果跑步时腿上还叠着
+         * 一半收腿的跳跃姿势，看着就是“小腿往肚皮翻”。
+         */
+        for(const key in this.animations)
+        {
+            const other = this.animations[key]
+
+            if(other === action || other.getEffectiveWeight() <= 0.001)
+                continue
+
+            if(other.paused)
+                other.stop()
+            else
+                other.fadeOut(fade)
+        }
 
         this.current = name
     }
@@ -377,14 +572,20 @@ export class Character
     updateLocomotion()
     {
         const speed = this.animationSpeed
+        const h = Character.LOCO_HYSTERESIS
 
         let name = 'idle'
 
-        if(speed > this.settings.jogSpeed + 2.4)
+        /**
+         * 每个阈值都加一段滞回：已经处在某个状态时，要掉出阈值再多一点才降级。
+         * 不加的话速度在阈值上下一抖，就会每帧都在 walk/jog/sprint 之间来回切，
+         * 每次切都 reset 动作 —— 表现就是跑起来卡顿、定格。
+         */
+        if(speed > this.settings.jogSpeed + 2.4 + (this.current === 'sprint' ? h : 0))
             name = 'sprint'
-        else if(speed > this.settings.walkSpeed + 1.3)
+        else if(speed > this.settings.walkSpeed + 1.3 + (this.current === 'jog' || this.current === 'sprint' ? h : 0))
             name = 'jog'
-        else if(speed > 0.15)
+        else if(speed > Math.max(0.04, 0.15 - (this.current === 'walk' ? h : 0)))
             name = 'walk'
 
         this.setAnimation(name)
@@ -575,6 +776,22 @@ export class Character
             translation.z
         )
         this.object3D.quaternion.setFromAxisAngle(this.upAxis, this.rotationY + this.settings.facingOffset)
+
+        // 静态自定义模型：没有骨骼动画，用程序化姿态模拟跑动（上下颠簸 + 前倾 + 轻微摇摆）
+        if(this.proceduralPose && this.poseGroup)
+        {
+            const speed = this.animationSpeed
+            const delta = this.game.ticker.deltaScaled
+            const moving = speed > 0.25
+
+            this.stepPhase += delta * (moving ? Math.min(speed * 1.4, 16) : 2.2)
+
+            const bob = moving ? Math.min(speed / 8, 1) * 0.055 : 0.014
+
+            this.poseGroup.position.y = Math.abs(Math.sin(this.stepPhase)) * bob
+            this.poseGroup.rotation.x = moving ? Math.min(speed / this.settings.sprintSpeed, 1) * 0.16 : 0
+            this.poseGroup.rotation.z = Math.sin(this.stepPhase) * 0.04 * Math.min(speed / 6, 1)
+        }
 
         /**
          * View > Focus point
