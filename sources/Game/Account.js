@@ -54,6 +54,8 @@ const ERROR_TEXT = {
     registered: 'This username is already taken',
     notRegistered: 'No account with this username was found',
     wrongPassword: 'Wrong password',
+    currentPassword: 'Enter your current password',
+    sameUsername: 'That is already your username',
     locked: 'Too many failed attempts, please try again in 15 minutes',
     ip: 'Too many attempts from here, try again later',
     server: 'The account service did not answer — retrying automatically, no need to refresh',
@@ -145,7 +147,23 @@ export class Account
             connectionText: element.querySelector('.js-account-connection-text'),
             logout: document.querySelector('.js-account-logout'),
             name: document.querySelector('.js-account-name'),
-            nametags: document.querySelector('.js-nametags')
+            nametags: document.querySelector('.js-nametags'),
+            renameTrigger: document.querySelector('.js-account-rename'),
+            repasswordTrigger: document.querySelector('.js-account-repassword'),
+            settings: {
+                renameForm: document.querySelector('.js-account-rename-form'),
+                renamePassword: document.querySelector('.js-account-rename-password'),
+                renameUsername: document.querySelector('.js-account-rename-username'),
+                renameStatus: document.querySelector('.js-account-rename-status'),
+                renameSubmit: document.querySelector('.js-account-rename-submit'),
+                repasswordForm: document.querySelector('.js-account-repassword-form'),
+                repasswordCurrent: document.querySelector('.js-account-repassword-current'),
+                repasswordNew: document.querySelector('.js-account-repassword-new'),
+                repasswordConfirm: document.querySelector('.js-account-repassword-confirm'),
+                repasswordStatus: document.querySelector('.js-account-repassword-status'),
+                repasswordSubmit: document.querySelector('.js-account-repassword-submit'),
+                reveals: [ ...document.querySelectorAll('.account-settings .js-account-reveal') ]
+            }
         }
 
         if(!this.ui.form)
@@ -169,6 +187,37 @@ export class Account
 
         // 菜单里那行「Account」：登出 + 显示当前昵称
         this.ui.logout?.addEventListener('click', () => this.logout())
+
+        // 修改用户名 / 密码
+        this.ui.renameTrigger?.addEventListener('click', () => this.openSettings('rename'))
+        this.ui.repasswordTrigger?.addEventListener('click', () => this.openSettings('repassword'))
+
+        this.ui.settings?.renameForm?.addEventListener('submit', (event) =>
+        {
+            event.preventDefault()
+            this.submitSettings('rename')
+        })
+
+        this.ui.settings?.repasswordForm?.addEventListener('submit', (event) =>
+        {
+            event.preventDefault()
+            this.submitSettings('repassword')
+        })
+
+        const settings = this.ui.settings
+
+        if(settings)
+        {
+            for(const field of [ settings.renamePassword, settings.renameUsername ])
+                field?.addEventListener('input', () => this.setSettingsStatus('rename', null))
+
+            for(const field of [ settings.repasswordCurrent, settings.repasswordNew, settings.repasswordConfirm ])
+                field?.addEventListener('input', () => this.setSettingsStatus('repassword', null))
+
+            // 修改密码那几个输入框的小眼睛
+            for(const reveal of settings.reveals)
+                reveal.addEventListener('click', () => this.toggleFieldReveal(reveal))
+        }
 
         this.setMode('login')
 
@@ -290,6 +339,34 @@ export class Account
         button.title = shown ? 'Hide password' : 'Show password'
 
         // 切完光标回到末尾，不然一切换光标就跑到开头
+        const caret = input.value.length
+        input.focus()
+        input.setSelectionRange(caret, caret)
+    }
+
+    setFieldReveal(button, shown)
+    {
+        const input = button?.closest('.account-input-wrap')?.querySelector('input')
+
+        if(!input)
+            return
+
+        input.type = shown ? 'text' : 'password'
+        button.setAttribute('aria-pressed', shown ? 'true' : 'false')
+        button.setAttribute('aria-label', shown ? 'Hide password' : 'Show password')
+        button.title = shown ? 'Hide password' : 'Show password'
+    }
+
+    toggleFieldReveal(button)
+    {
+        const input = button?.closest('.account-input-wrap')?.querySelector('input')
+
+        if(!input)
+            return
+
+        const shown = input.type === 'password'
+        this.setFieldReveal(button, shown)
+
         const caret = input.value.length
         input.focus()
         input.setSelectionRange(caret, caret)
@@ -598,6 +675,212 @@ export class Account
     {
         this.clearToken()
         window.location.reload()
+    }
+
+    // ———— 修改用户名 / 密码 ————
+
+    openSettings(focus = 'rename')
+    {
+        const settings = this.ui?.settings
+
+        if(!settings || !this.user)
+            return
+
+        // 每次打开都是一张干净的表单，只把当前名字填进去当参考
+        settings.renamePassword.value = ''
+        settings.renameUsername.value = this.getNickname() || this.user.username
+        settings.repasswordCurrent.value = ''
+        settings.repasswordNew.value = ''
+        settings.repasswordConfirm.value = ''
+
+        // 每次打开都回到小圆点状态，别把上次「显示密码」的状态带过来
+        for(const reveal of settings.reveals)
+            this.setFieldReveal(reveal, false)
+
+        this.setSettingsStatus('rename', null)
+        this.setSettingsStatus('repassword', null)
+
+        // 菜单和模态都占着输入焦点，先把菜单收掉再开
+        this.game?.menu?.close()
+        this.game?.modals?.open('account-settings')
+
+        // 模态 open() 自己会在两帧后聚焦 .js-main-focus（改名密码框），这里按入口覆盖
+        const target = focus === 'repassword' ? settings.repasswordCurrent : settings.renamePassword
+
+        requestAnimationFrame(() => requestAnimationFrame(() => target?.focus()))
+    }
+
+    setSettingsStatus(kind, text, type = null)
+    {
+        const element = this.ui?.settings?.[`${kind}Status`]
+
+        if(!element)
+            return
+
+        element.textContent = text || ''
+        element.classList.toggle('is-hidden', !text)
+        element.classList.toggle('is-success', type === 'success')
+        element.classList.toggle('is-error', type === 'error')
+    }
+
+    setSettingsBusy(kind, busy)
+    {
+        const settings = this.ui?.settings
+
+        if(!settings)
+            return
+
+        const submit = kind === 'rename' ? settings.renameSubmit : settings.repasswordSubmit
+
+        if(!submit)
+            return
+
+        submit.disabled = busy
+        submit.classList.toggle('is-busy', busy)
+        submit.setAttribute('aria-busy', busy ? 'true' : 'false')
+    }
+
+    async submitSettings(kind)
+    {
+        const settings = this.ui?.settings
+
+        if(!settings || !this.user || !this.token)
+            return
+
+        if(kind === 'rename')
+        {
+            const currentPassword = settings.renamePassword.value
+            const username = settings.renameUsername.value.trim()
+
+            this.setSettingsStatus('rename', null)
+
+            if(!USERNAME_PATTERN.test(username))
+            {
+                this.setSettingsStatus('rename', ERROR_TEXT.username, 'error')
+                settings.renameUsername.focus()
+                return
+            }
+
+            if(!currentPassword)
+            {
+                this.setSettingsStatus('rename', ERROR_TEXT.currentPassword, 'error')
+                settings.renamePassword.focus()
+                return
+            }
+
+            this.setSettingsBusy('rename', true)
+
+            let result
+
+            try
+            {
+                result = await this.request('/api/account/username', { body: { currentPassword, username } })
+            }
+            finally
+            {
+                this.setSettingsBusy('rename', false)
+            }
+
+            if(!result.ok)
+            {
+                this.setSettingsStatus('rename', ERROR_TEXT[result.error] || ERROR_TEXT.server, 'error')
+                return
+            }
+
+            this.applyRename(result.data.user)
+            settings.renamePassword.value = ''
+            this.setSettingsStatus('rename', `Username changed to ${result.data.user.nickname}`, 'success')
+            return
+        }
+
+        const currentPassword = settings.repasswordCurrent.value
+        const newPassword = settings.repasswordNew.value
+        const confirm = settings.repasswordConfirm.value
+
+        this.setSettingsStatus('repassword', null)
+
+        if(!currentPassword)
+        {
+            this.setSettingsStatus('repassword', ERROR_TEXT.currentPassword, 'error')
+            settings.repasswordCurrent.focus()
+            return
+        }
+
+        if(newPassword.length < PASSWORD_MIN)
+        {
+            this.setSettingsStatus('repassword', ERROR_TEXT.password, 'error')
+            settings.repasswordNew.focus()
+            return
+        }
+
+        if(newPassword.toLowerCase() === this.user.username.toLowerCase())
+        {
+            this.setSettingsStatus('repassword', ERROR_TEXT.sameAsUsername, 'error')
+            settings.repasswordNew.focus()
+            return
+        }
+
+        if(newPassword !== confirm)
+        {
+            this.setSettingsStatus('repassword', ERROR_TEXT.match, 'error')
+            settings.repasswordConfirm.focus()
+            return
+        }
+
+        this.setSettingsBusy('repassword', true)
+
+        let result
+
+        try
+        {
+            result = await this.request('/api/account/password', { body: { currentPassword, newPassword } })
+        }
+        finally
+        {
+            this.setSettingsBusy('repassword', false)
+        }
+
+        if(!result.ok)
+        {
+            this.setSettingsStatus('repassword', ERROR_TEXT[result.error] || ERROR_TEXT.server, 'error')
+            return
+        }
+
+        settings.repasswordCurrent.value = ''
+        settings.repasswordNew.value = ''
+        settings.repasswordConfirm.value = ''
+        this.setSettingsStatus('repassword', 'Password updated', 'success')
+    }
+
+    /**
+     * 改名成功后把本地所有还记着旧名字的地方刷一遍。
+     * 联机在线表是按 username 记人的，必须重连一次服务端才会用新名字重新登记。
+     */
+    applyRename(user)
+    {
+        this.setUser(user)
+
+        const name = user.nickname || user.username
+
+        if(this.ui?.name)
+            this.ui.name.textContent = name
+
+        const nametagName = this.nametag?.querySelector('.nametag-name')
+
+        if(nametagName)
+            nametagName.textContent = name
+
+        const points = this.game?.points
+
+        if(points)
+        {
+            points.username = user.username
+            points.nickname = name
+            points.refreshPoints()
+            points.refreshLeaderboard()
+        }
+
+        this.game?.server?.reconnect()
     }
 
     // 服务器（通过联机通道）说不认我们手上的 token：先跟 HTTP 那边再核对一次。

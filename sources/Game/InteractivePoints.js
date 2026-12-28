@@ -30,6 +30,8 @@ export class InteractivePoints
         this.revealed = false
         this.temporaryHidden = true
         this.needsTest = false
+        // 人在走路时用人的位置判断距离（player.position 一直跟着冻结的车）
+        this.characterPosition2 = new THREE.Vector2()
 
         this.setSounds()
         this.setGeometries()
@@ -586,25 +588,40 @@ export class InteractivePoints
         return item
     }
 
+    /**
+     * 用来判定距离的平面坐标：人在走路时跟着人，开车/开船时跟着车船
+     */
+    getInteractivePosition()
+    {
+        const character = this.game.character
+
+        if(character?.active)
+            return this.characterPosition2.set(character.position.x, character.position.z)
+
+        return this.game.player.position2
+    }
+
     update()
     {
+        const playerPosition2 = this.getInteractivePosition()
+
         // Player testing (not cursor intersect)
         const distanceTraveled = Math.hypot(
-            this.playerPosition.value.x - this.game.player.position2.x,
-            this.playerPosition.value.y - this.game.player.position2.y
+            this.playerPosition.value.x - playerPosition2.x,
+            this.playerPosition.value.y - playerPosition2.y
         )
 
         // Only update is moved enough
         if(distanceTraveled > 0.2 || this.needsTest)
         {
             this.needsTest = false
-            this.playerPosition.value.copy(this.game.player.position2)
+            this.playerPosition.value.copy(playerPosition2)
 
             let distance = Infinity
             let activeItem = null
             for(const item of this.items)
             {
-                const itemDistance = Math.hypot(item.position.x - this.game.player.position2.x, item.position.y - this.game.player.position2.y)
+                const itemDistance = Math.hypot(item.position.x - playerPosition2.x, item.position.y - playerPosition2.y)
                 // 默认 2.5 米触发圈；个别点（比如水面上的船刷新点）可以在 item 上写 triggerRadius 放宽
                 const isIn = itemDistance < (item.triggerRadius ?? 2.5)
                 

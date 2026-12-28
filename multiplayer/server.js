@@ -63,7 +63,8 @@ const ACCOUNT_URL = process.env.ACCOUNT_URL || 'http://localhost:3000'
 const INTERNAL_SECRET = process.env.MULTIPLAYER_INTERNAL_SECRET || ''
 
 const PLAYER_TTL = 60 * 1000
-const BROADCAST_INTERVAL = 1000
+// 250ms 广播一次位置，客户端再做插值；1 秒一次会让别人的移动像瞬移
+const BROADCAST_INTERVAL = 250
 const MAX_BODY_BYTES = 16 * 1024
 
 const players = new Map()   // username -> 在线玩家
@@ -209,6 +210,8 @@ function presenceList()
         level: player.level,
         speed: Math.round(player.speed * 3.6),
         position: player.position,
+        rotation: player.rotation,
+        vehicle: player.vehicle,
     }))
 }
 
@@ -298,7 +301,9 @@ wss.on('connection', (socket) =>
                 tier: 'Rookie',
                 level: 1,
                 speed: 0,
-                position: { x: 0, z: 0 },
+                position: { x: 0, y: 0, z: 0 },
+                rotation: 0,
+                vehicle: null,
                 socket,
                 updatedAt: Date.now(),
             }
@@ -329,7 +334,21 @@ wss.on('connection', (socket) =>
             player.speed = Math.max(0, message.speed)
 
         if(message.position && Number.isFinite(message.position.x) && Number.isFinite(message.position.z))
-            player.position = { x: message.position.x, z: message.position.z }
+        {
+            player.position = {
+                x: message.position.x,
+                y: Number.isFinite(message.position.y) ? message.position.y : 0,
+                z: message.position.z,
+            }
+        }
+
+        if(Number.isFinite(message.rotation))
+            player.rotation = message.rotation
+
+        if(typeof message.vehicle === 'string')
+            player.vehicle = message.vehicle.slice(0, 40)
+        else if(message.vehicle === null)
+            player.vehicle = null
 
         player.updatedAt = Date.now()
     })

@@ -29,6 +29,20 @@ export class View
         this.idealRatio = idealRatio
         this.ratioOverflow = Math.max(1, this.idealRatio / this.game.viewport.ratio) - 1
 
+        // 室内镜头（月球基地内部）：0 = 室外远景，1 = 贴着人物的小范围近景
+        this.indoor = { active: false, progress: 0, previousPhi: null }
+
+        // 第一人称（步行时按 V）：镜头贴到人物眼睛，人物模型自动隐藏
+        this.firstPerson = {
+            active: false,
+            progress: 0,
+            eye: new THREE.Vector3(),
+            forward: new THREE.Vector3(),
+            lookAt: new THREE.Vector3(),
+            // 用 Camera 当朝向代理：普通 Object3D 的 lookAt 会让 +Z 朝目标，正好反 180°
+            dummy: new THREE.PerspectiveCamera(),
+        }
+
         if(this.game.debug.active)
         {
             this.debugPanel = this.game.debug.panel.addFolder({
@@ -82,19 +96,43 @@ export class View
         }, 1)
 
         // Toggle
-        if(this.game.debug.active)
-        {
-            this.game.inputs.addActions([
-                { name: 'viewToggle', categories: [], keys: [ 'Keyboard.KeyV' ] }
-            ])
+        // V：步行时切第一/第三人称（所有人可用）；开车/开船时仍然是调试用的自由镜头
+        this.game.inputs.addActions([
+            { name: 'viewToggle', categories: [], keys: [ 'Keyboard.KeyV' ] }
+        ])
 
-            this.game.inputs.events.on('viewToggle', (action) =>
-            {
-                if(action.active)
-                {
-                    this.toggleMode()
-                }
-            })
+        this.game.inputs.events.on('viewToggle', (action) =>
+        {
+            if(!action.active)
+                return
+
+            if(this.game.character?.active)
+                this.toggleFirstPerson()
+            else if(this.game.debug.active)
+                this.toggleMode()
+        })
+    }
+
+    toggleFirstPerson()
+    {
+        this.firstPerson.active = ! this.firstPerson.active
+
+        if(this.firstPerson.active)
+        {
+            if(this.mode !== View.MODE_DEFAULT)
+                this.setMode(View.MODE_DEFAULT)
+
+            // 第一人称要能抬头：放宽俯仰范围，并把视线摆平
+            this.mouseLook.phiEdges.min = Math.PI * 0.08
+            this.mouseLook.phiEdges.max = Math.PI * 0.72
+            gsap.to(this.spherical, { phi: Math.PI * 0.5, duration: 0.35, ease: 'power2.out', overwrite: true })
+        }
+        else
+        {
+            this.mouseLook.phiEdges.min = Math.PI * 0.04
+            this.mouseLook.phiEdges.max = Math.PI * 0.47
+            const phi = this.indoor.active ? Math.PI * 0.42 : Math.PI * 0.31
+            gsap.to(this.spherical, { phi, duration: 0.35, ease: 'power2.out', overwrite: true })
         }
     }
 
@@ -401,6 +439,10 @@ export class View
 
         this.defaultCamera = this.camera.clone()
         this.freeCamera = this.camera.clone()
+
+        // 镜头避障：别的系统（如月球机库）把这些网格塞进来，镜头射线撞到就把机位往前拉
+        this.obstacles = []
+        this.obstacleRaycaster = new THREE.Raycaster()
 
         this.game.scene.add(this.camera, this.defaultCamera, this.freeCamera)
 
@@ -808,6 +850,66 @@ export class View
         }
     }
 
+    /**
+     * 室内模式：月球基地内部空间只有 3 米高、12 米见方，室外那套 21 米远的机位完全不能用。
+     * 进入时把俯角压低一点（默认 0.31π 太像俯视，会顶到天花板），离开时恢复。
+     */
+    setIndoor(_active)
+    {
+        if(_active === this.indoor.active)
+            return
+
+        this.indoor.active = _active
+
+        if(_active)
+        {
+            this.indoor.previousPhi = this.spherical.phi
+            gsap.to(this.spherical, { phi: Math.PI * 0.42, duration: 0.7, ease: 'power2.inOut', overwrite: true })
+        }
+        else if(this.indoor.previousPhi !== null)
+        {
+            gsap.to(this.spherical, { phi: this.indoor.previousPhi, duration: 0.7, ease: 'power2.inOut', overwrite: true })
+            this.indoor.previousPhi = null
+        }
+    }
+
+    /**
+     * 镜头避障：从焦点往机位打一条射线，撞到障碍物就把机位收到障碍物前面。
+     * 障碍物由外部注册（game.view.obstacles），目前只有月球机库的墙和穹顶。
+     */
+    applyObstacleAvoidance()
+    {
+        if(!this.obstacles.length)
+            return
+
+        const focus = this.focusPoint.smoothedPosition
+        const offset = this.position.clone().sub(focus)
+        const distance = offset.length()
+
+        if(distance < 0.001)
+            return
+
+        const indoor = this.indoor.progress
+        const direction = offset.multiplyScalar(1 / distance)
+        this.obstacleRaycaster.set(focus, direction)
+        this.obstacleRaycaster.far = distance
+
+        const intersects = this.obstacleRaycaster.intersectObjects(this.obstacles, false)
+
+        if(intersects.length)
+        {
+            // 室内墙离人只有一两米，最小距离要收到 0.25 米，不然会直接被推到墙里
+            const minDistance = lerp(2.2, 0.25, indoor)
+            const margin = lerp(0.7, 0.12, indoor)
+            const safeDistance = Math.max(minDistance, intersects[0].distance - margin)
+            this.position.copy(focus).addScaledVector(direction, safeDistance)
+
+            // 机位被墙压得太近会钻进车里：抬高一点改成俯视（室内层高只有 3 米，抬一点点就够）
+            const closeness = 1 - Math.min(1, safeDistance / 8)
+            this.position.y += closeness * lerp(3.6, 0.3, indoor)
+        }
+    }
+
     update()
     {
         // Mouse look
@@ -908,12 +1010,25 @@ export class View
         }
 
         // Radius
-        const radiusMax = this.spherical.radius.edges.max + this.ratioOverflow * this.spherical.radius.nonIdealRatioOffset
-        this.spherical.radius.current = lerp(this.spherical.radius.edges.min, radiusMax, 1 - this.zoom.smoothedRatio)
+        // 室内（月球基地内部）把镜头从 15…30 米收到 3.4…5 米，否则镜头会卡在舱室外面的墙里
+        const indoorTarget = this.indoor.active ? 1 : 0
+        this.indoor.progress += (indoorTarget - this.indoor.progress) * Math.min(1, this.game.ticker.delta * 4)
+        const indoorProgress = this.indoor.progress
+
+        const outdoorMax = this.spherical.radius.edges.max + this.ratioOverflow * this.spherical.radius.nonIdealRatioOffset
+        const radiusMin = lerp(this.spherical.radius.edges.min, 3.4, indoorProgress)
+        const radiusMax = lerp(outdoorMax, 5.0, indoorProgress)
+        this.spherical.radius.current = lerp(radiusMin, radiusMax, 1 - this.zoom.smoothedRatio)
         this.spherical.offset.setFromSphericalCoords(this.spherical.radius.current, this.spherical.phi, this.spherical.theta)
 
         // Position
         this.position.copy(this.focusPoint.smoothedPosition).add(this.spherical.offset)
+
+        // 镜头避障（进机库这类室内场景时把镜头拉到墙内侧，别穿进墙里看一片白）
+        this.applyObstacleAvoidance()
+
+        // 当前机位离焦点多远（室内用来判断要不要把人物藏起来，免得镜头贴脸）
+        this.cameraDistance = this.position.distanceTo(this.focusPoint.smoothedPosition)
 
         // Default camera position
         this.delta = this.position.clone().sub(this.defaultCamera.position)
@@ -928,6 +1043,28 @@ export class View
         this.roll.value += this.roll.speed * this.game.ticker.deltaScaled
         this.roll.speed *= 1 - this.roll.damping * this.game.ticker.deltaScaled
         this.defaultCamera.rotation.z += this.roll.value
+
+        // 第一人称：镜头从第三人称机位滑到人物眼睛处，朝视线方向看
+        if(!this.game.character?.active)
+            this.firstPerson.active = false
+
+        const firstPersonTarget = this.firstPerson.active ? 1 : 0
+        this.firstPerson.progress += (firstPersonTarget - this.firstPerson.progress) * Math.min(1, this.game.ticker.delta * 10)
+
+        if(this.firstPerson.progress > 0.001 && this.mode === View.MODE_DEFAULT)
+        {
+            const progress = this.firstPerson.progress
+            const eye = this.firstPerson.eye.copy(this.focusPoint.smoothedPosition)
+            eye.y += 0.72
+
+            const forward = this.firstPerson.forward.copy(this.spherical.offset).normalize().negate()
+
+            this.firstPerson.dummy.position.copy(eye)
+            this.firstPerson.dummy.lookAt(this.firstPerson.lookAt.copy(eye).add(forward))
+
+            this.defaultCamera.position.lerp(eye, progress)
+            this.defaultCamera.quaternion.slerp(this.firstPerson.dummy.quaternion, progress)
+        }
 
         // Cinematic
         if(this.cinematic.progress > 0)
@@ -952,6 +1089,15 @@ export class View
                 this.camera.position.copy(this.freeCamera.position)
                 this.camera.quaternion.copy(this.freeCamera.quaternion)
             }
+        }
+
+        // 室内把长焦（25°）放宽到 40°，第一人称再放宽到 58°：3 米半径里长焦只能看到人物的背
+        const fov = lerp(lerp(25, 40, this.indoor.progress), 58, this.firstPerson.progress)
+
+        if(Math.abs(this.camera.fov - fov) > 0.01)
+        {
+            this.camera.fov = fov
+            this.camera.updateProjectionMatrix()
         }
 
         // Cameras matrices

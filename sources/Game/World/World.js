@@ -34,6 +34,7 @@ import { PandoraFence } from './PandoraFence.js'
 import { Territory } from './Territory.js'
 import { Boats } from './Boats.js'
 import { COMMAND_BASE_CONFIG } from './commandBaseConfig.js'
+import { ROCKET_SITE_CONFIG } from './rocketSiteConfig.js'
 import { Agent } from './Agent.js'
 
 export class World
@@ -172,20 +173,29 @@ export class World
     }
 
     /**
-     * 剔除私塾落点半径内的树木引用，避免大树/树冠穿过建筑（「夹杂」问题）。
+     * 剔除建筑落点半径内的树木引用，避免大树/树冠穿过建筑（「夹杂」问题）。
      * 只影响传进 Trees 的数组副本，不动原始资源；草是程序化散布，不在此列。
      */
     filterSceneryOutside(_children)
     {
-        const { x, z } = COMMAND_BASE_CONFIG.position
-        const radiusSq = COMMAND_BASE_CONFIG.clearRadius * COMMAND_BASE_CONFIG.clearRadius
+        // 要清树的落点：指挥基地、火箭发射场
+        const clearZones = [
+            { position: COMMAND_BASE_CONFIG.position, radius: COMMAND_BASE_CONFIG.clearRadius },
+            { position: ROCKET_SITE_CONFIG.position, radius: ROCKET_SITE_CONFIG.clearRadius },
+        ]
 
         return _children.filter((child) =>
         {
-            const dx = child.position.x - x
-            const dz = child.position.z - z
+            for(const zone of clearZones)
+            {
+                const dx = child.position.x - zone.position.x
+                const dz = child.position.z - zone.position.z
 
-            return dx * dx + dz * dz > radiusSq
+                if(dx * dx + dz * dz < zone.radius * zone.radius)
+                    return false
+            }
+
+            return true
         })
     }
 

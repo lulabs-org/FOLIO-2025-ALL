@@ -259,7 +259,7 @@ export class Player
             { name: 'suspensionsFrontRight', categories: [ 'wandering', 'racing'              ], keys: [ 'Keyboard.Numpad9', 'Keyboard.Digit3' ] },
             { name: 'suspensionsBackRight',  categories: [ 'wandering', 'racing'              ], keys: [ 'Keyboard.Numpad3', 'Keyboard.Digit4' ] },
             { name: 'suspensionsBackLeft',   categories: [ 'wandering', 'racing'              ], keys: [ 'Keyboard.Numpad1', 'Keyboard.Digit1' ] },
-            { name: 'interact',              categories: [ 'wandering', 'racing', 'cinematic' ], keys: [ 'Keyboard.Enter', 'Keyboard.KeyE', 'Keyboard.KeyF', 'Keyboard.KeyQ', 'Gamepad.cross' ] },
+            { name: 'interact',              categories: [ 'wandering', 'racing', 'cinematic', 'walking' ], keys: [ 'Keyboard.Enter', 'Keyboard.KeyE', 'Keyboard.KeyF', 'Keyboard.KeyQ', 'Gamepad.cross' ] },
             { name: 'honk',                  categories: [ 'wandering', 'racing', 'cinematic' ], keys: [ 'Keyboard.KeyH', 'Gamepad.l3' ] },
             // 上船 / 下船（E、回车、F 都被场景里的互动点占着，C 又是下车，所以用 G）
             // 走路时 filter 是 'walking'，两个类别都得挂，否则人在岸上按 G 根本不会响应
@@ -1013,9 +1013,9 @@ export class Player
             this.game.achievements.setProgress('fullDay', 1)
         }
 
-        // Sea achievement
+        // Sea achievement（月球离地球中心 9000，别在月面上误判成“开到海里”）
         const distanceToCenter = this.position2.length()
-        if(distanceToCenter > 120)
+        if(distanceToCenter > 120 && this.game.rocketTravel?.state !== 'moon')
             this.game.achievements.setProgress('sea', 1)
 
         // Go high achievements

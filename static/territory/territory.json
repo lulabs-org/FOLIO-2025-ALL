@@ -28,9 +28,9 @@
     "colliders": true,
     "wall": { "height": 1.5, "thickness": 1, "depth": 3 },
     "gates": { "auto": "midpoints", "width": 6, "override": { "south": { "x": 55 } } },
-    "spawn": { "name": "landing", "x": -9, "z": 8 },
+    "spawn": { "name": "landing", "x": 86, "z": 70 },
     "defense": {
-        "enabled": true,
+        "enabled": false,
         "countdown": 3,
         "skyHeight": 50,
         "missileScale": 4,

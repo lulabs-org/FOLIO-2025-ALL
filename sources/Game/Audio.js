@@ -678,6 +678,11 @@ export class Audio
         if(soundToggleLocal !== null && soundToggleLocal === '1')
             this.mute.activate()
 
+        // 本地调试（npm start 的 localhost）默认静音：反复进场测东西时不用一直被爆炸声吵。
+        // 只影响开发环境的默认值，线上构建不受影响；按 L 随时可以开回来（会写入本地偏好）
+        else if(soundToggleLocal === null && import.meta.env.DEV)
+            this.mute.activate()
+
         // Inputs keyboard
         this.game.inputs.addActions([
             { name: 'mute', categories: [ 'intro', 'modal', 'menu', 'racing', 'cinematic', 'wandering' ], keys: [ 'Keyboard.l' ] },

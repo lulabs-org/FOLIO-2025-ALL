@@ -508,6 +508,105 @@ body.hide-nametags .nametags
     &.is-offscreen
         opacity 0
 
+// ———— 修改用户名 / 密码 ————
+
+.account-actions
+    display flex
+    flex-wrap wrap
+    gap 8px
+
+.account-settings
+    .container
+        width 520px
+        max-width calc(100vw - 32px)
+
+    .content
+        position relative
+        padding 30px 30px 26px
+        border-radius 12px
+
+    .account-settings-title
+        font-family "Amatic SC", sans-serif
+        font-weight 700
+        font-size 2.6rem
+        line-height 1
+        margin-bottom 6px
+
+    .account-settings-hint
+        font-size 0.78rem
+        line-height 1.45
+        opacity 0.62
+        margin-bottom 16px
+
+    .account-settings-form
+        display flex
+        flex-direction column
+        gap 10px
+
+        & + .account-settings-form
+            margin-top 20px
+            padding-top 18px
+            border-top 1px solid alpha(#ffffff, 0.12)
+
+    .account-settings-heading
+        font-size 0.72rem
+        font-weight 700
+        letter-spacing 0.14em
+        text-transform uppercase
+        opacity 0.55
+
+    .account-settings-field
+        display flex
+        flex-direction column
+        gap 6px
+
+        span
+            font-size 0.74rem
+            font-weight 700
+            opacity 0.7
+
+        .account-input-wrap
+            position relative
+
+            input
+                padding-right 44px
+
+        input
+            display block
+            width 100%
+            height 42px
+            padding 0 12px
+            border-radius $radius
+            border 1px solid alpha(#ffffff, 0.18)
+            background alpha(#0d0912, 0.55)
+            color #ffffff
+            font-family inherit
+            font-size 0.9rem
+            outline none
+            transition border-color 0.2s ease, box-shadow 0.2s ease
+
+            &:focus
+                border-color alpha($account-accent, 0.7)
+                box-shadow 0 0 0 3px alpha($account-accent, 0.14)
+
+    .account-settings-status
+        font-size 0.78rem
+        line-height 1.4
+        padding 2px 0
+
+        &.is-hidden
+            display none
+
+        &.is-error
+            color $account-danger
+
+        &.is-success
+            color $account-success
+
+    .account-settings-form .button
+        align-self flex-start
+        margin-top 2px
+
 // ———— 动画 ———————
 
 @keyframes account-rise

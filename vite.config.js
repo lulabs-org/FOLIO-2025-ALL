@@ -22,6 +22,13 @@ export default {
             {
                 target: process.env.VITE_ACCOUNT_URL || 'http://localhost:3000',
                 changeOrigin: true
+            },
+            // 多人服务：线上由 nginx 反代，开发时同样走同源 /ws，代码不用分环境
+            '/ws':
+            {
+                target: 'ws://localhost:3200',
+                ws: true,
+                changeOrigin: true
             }
         }
     },

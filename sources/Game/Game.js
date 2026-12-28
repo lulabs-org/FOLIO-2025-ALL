@@ -34,6 +34,10 @@ import { Territory } from './Territory.js'
 import { TerritoryFence } from './World/TerritoryFence.js'
 import { TerritoryDefense } from './World/TerritoryDefense.js'
 import { CommandBase } from './World/CommandBase.js'
+import { RocketSite } from './World/RocketSite.js'
+import { Moon } from './World/Moon.js'
+import { MoonRover } from './World/MoonRover.js'
+import { RocketTravel } from './RocketTravel.js'
 import { Overlay } from './Overlay.js'
 import { Tornado } from './Tornado.js'
 import { InteractivePoints } from './InteractivePoints.js'
@@ -55,6 +59,7 @@ import gsap from 'gsap'
 import { Map } from './Map.js'
 import { Train } from './World/Train.js'
 import { Points } from './Points.js'
+import { RemotePlayers } from './RemotePlayers.js'
 
 export class Game
 {
@@ -232,7 +237,8 @@ export class Game
                 [ 'careerUzikTexture',                     `career/careerUzik.${compressedTextureExtension}${cb}`,                               compressedTextureFormat, (resource) => { resource.flipY = false; resource.minFilter = THREE.LinearFilter; resource.magFilter = THREE.LinearFilter; resource.generateMipmaps = false; resource.wrapS = THREE.ClampToEdgeWrapping; resource.wrapT = THREE.ClampToEdgeWrapping; } ],
                 [ 'timeMachineScreenMGSTexture',           `timeMachine/timeMachineScreenMGS.${compressedTextureExtension}${cb}`,                compressedTextureFormat, (resource) => { resource.minFilter = THREE.NearestFilter; resource.magFilter = THREE.NearestFilter; resource.generateMipmaps = false; resource.wrapS = THREE.ClampToEdgeWrapping; resource.wrapT = THREE.ClampToEdgeWrapping; resource.colorSpace = THREE.SRGBColorSpace; } ],
                 [ 'timeMachineScreenFolioTexture',         `timeMachine/timeMachineScreenFolio.${compressedTextureExtension}${cb}`,              compressedTextureFormat, (resource) => { resource.minFilter = THREE.NearestFilter; resource.magFilter = THREE.NearestFilter; resource.generateMipmaps = false; resource.wrapS = THREE.ClampToEdgeWrapping; resource.wrapT = THREE.ClampToEdgeWrapping; resource.colorSpace = THREE.SRGBColorSpace; } ],
-                [ 'characterModel',                        `character/character${compressedModelSuffix}.glb${cb}`,                               'gltf' ],
+                [ 'characterModel',                        `character/man-rigged.glb${cb}`,                                                       'gltf' ],
+                [ 'characterModelMoon',                    `character/moon-man-rigged.glb${cb}`,                                                  'gltf' ],
                 [ 'pandoraFenceModel', `fences/bambooFence.glb${cb}`, 'gltf' ],
                 // 指挥基地：AI 对话终端（已用 simplify-model.js 减面压贴图，不走 -compressed 后缀）
                 [ 'commandBaseModel', `base/commandbase.glb${cb}`, 'gltf' ],
@@ -270,8 +276,24 @@ export class Game
         this.world.loadDeferredResources()
         this.points = new Points()
 
+        // 其他玩家的替身与名牌（多人服务只转发位置，渲染在客户端）
+        this.remotePlayers = new RemotePlayers()
+
         // 指挥基地（AI 对话终端）：必须在 world.step(1) 之后——那时 floor / interactivePoints / materials 才都就绪
         this.commandBase = new CommandBase()
+
+        // 火箭发射场：模型异步加载，进场后才到位，不占首屏
+        this.rocketSite = new RocketSite()
+
+        // 月球关卡（地形 + 月球基地 + 月球发射台）：放在世界坐标 x=9000，和地球互不干扰
+        this.moon = new Moon()
+
+        // 火箭出行：LAUNCH 按钮、锁镜头升空、切月球、3 分钟刷新火箭
+        this.rocketTravel = new RocketTravel()
+
+        // 月球车：月球上把跑车外观换成月球车（物理不变）
+        this.moonRover = new MoonRover()
+
         this.territoryDefense = new TerritoryDefense()
         this.overlay = new Overlay()
 

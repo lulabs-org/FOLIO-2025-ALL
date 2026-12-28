@@ -435,10 +435,20 @@
                                                 Account
                                             </td>
                                             <td>
-                                                <button class="js-account-logout button is-small has-tooltip">
-                                                    <div class="js-tooltip tooltip">Signs you out on this device. Your progress stays on the server.</div>
-                                                    <span class="js-account-name">Sign out</span>
-                                                </button>
+                                                <div class="account-actions">
+                                                    <button class="js-account-rename button is-small has-tooltip">
+                                                        <div class="js-tooltip tooltip">Change the name other players see. Progress and points stay with the account.</div>
+                                                        <span>Change username</span>
+                                                    </button>
+                                                    <button class="js-account-repassword button is-small has-tooltip">
+                                                        <div class="js-tooltip tooltip">Pick a new password. Your current password is required.</div>
+                                                        <span>Change password</span>
+                                                    </button>
+                                                    <button class="js-account-logout button is-small has-tooltip">
+                                                        <div class="js-tooltip tooltip">Signs you out on this device. Your progress stays on the server.</div>
+                                                        <span class="js-account-name">Sign out</span>
+                                                    </button>
+                                                </div>
                                             </td>
                                         </tr>
                                     </tbody>
@@ -1041,6 +1051,80 @@
                         </div>
 
                         <iframe class="js-commandbase-frame commandbase-frame js-main-focus" src="about:blank" title="DeepTutor" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Account settings：修改用户名 / 密码 -->
+            <div class="js-modal modal account-settings" data-name="account-settings">
+                <div class="container">
+                    <div class="content">
+                        <button class="js-close close">
+                            <img class="icon is-default" src="ui/close.svg" loading="lazy">
+                            <span class="icon is-xbox">A</span>
+                        </button>
+
+                        <div class="account-settings-title">Account settings</div>
+                        <p class="account-settings-hint">You stay signed in. Progress and points follow the account automatically.</p>
+
+                        <form class="js-account-rename-form account-settings-form" action="#">
+                            <div class="account-settings-heading">Username</div>
+
+                            <label class="account-settings-field">
+                                <span>Current password</span>
+                                <input class="js-account-rename-password js-main-focus" type="password" autocomplete="current-password" maxlength="128">
+                            </label>
+
+                            <label class="account-settings-field">
+                                <span>New username</span>
+                                <input class="js-account-rename-username" type="text" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="16" placeholder="2 to 16 characters">
+                            </label>
+
+                            <div class="js-account-rename-status account-settings-status is-hidden" role="status"></div>
+
+                            <button type="submit" class="js-account-rename-submit button is-small">Save username</button>
+                        </form>
+
+                        <form class="js-account-repassword-form account-settings-form" action="#">
+                            <div class="account-settings-heading">Password</div>
+
+                            <label class="account-settings-field">
+                                <span>Current password</span>
+                                <div class="account-input-wrap">
+                                    <input class="js-account-repassword-current" type="password" autocomplete="current-password" maxlength="128">
+                                    <button type="button" class="js-account-reveal account-reveal" aria-pressed="false" aria-label="Show password" title="Show password">
+                                        <svg class="account-reveal-eye" viewBox="0 0 24 24" aria-hidden="true"><path d="M1.8 12S5.4 5.6 12 5.6 22.2 12 22.2 12 18.6 18.4 12 18.4 1.8 12 1.8 12Z" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+                                        <svg class="account-reveal-slash" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20 20 4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+                                    </button>
+                                </div>
+                            </label>
+
+                            <label class="account-settings-field">
+                                <span>New password</span>
+                                <div class="account-input-wrap">
+                                    <input class="js-account-repassword-new" type="password" autocomplete="new-password" maxlength="128" placeholder="At least 6 characters">
+                                    <button type="button" class="js-account-reveal account-reveal" aria-pressed="false" aria-label="Show password" title="Show password">
+                                        <svg class="account-reveal-eye" viewBox="0 0 24 24" aria-hidden="true"><path d="M1.8 12S5.4 5.6 12 5.6 22.2 12 22.2 12 18.6 18.4 12 18.4 1.8 12 1.8 12Z" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+                                        <svg class="account-reveal-slash" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20 20 4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+                                    </button>
+                                </div>
+                            </label>
+
+                            <label class="account-settings-field">
+                                <span>Repeat new password</span>
+                                <div class="account-input-wrap">
+                                    <input class="js-account-repassword-confirm" type="password" autocomplete="new-password" maxlength="128">
+                                    <button type="button" class="js-account-reveal account-reveal" aria-pressed="false" aria-label="Show password" title="Show password">
+                                        <svg class="account-reveal-eye" viewBox="0 0 24 24" aria-hidden="true"><path d="M1.8 12S5.4 5.6 12 5.6 22.2 12 22.2 12 18.6 18.4 12 18.4 1.8 12 1.8 12Z" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="3.1" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+                                        <svg class="account-reveal-slash" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20 20 4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+                                    </button>
+                                </div>
+                            </label>
+
+                            <div class="js-account-repassword-status account-settings-status is-hidden" role="status"></div>
+
+                            <button type="submit" class="js-account-repassword-submit button is-small">Save password</button>
+                        </form>
                     </div>
                 </div>
             </div>

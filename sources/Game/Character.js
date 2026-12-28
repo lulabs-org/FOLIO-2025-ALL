@@ -31,6 +31,10 @@ export class Character
         this.settings.rotationEasing = 12
         this.settings.jumpVelocity = 5.2
         this.settings.gravity = - 9.81
+        // 月球：重力只有地球的 1/6，起跳速度压低，换来更长的滞空和飘着走的感觉
+        this.settings.moonGravity = - 1.62
+        this.settings.moonJumpVelocity = 2.2
+        this.settings.moonSpeedEasing = 3.2
         this.settings.enterDistance = 5
         this.settings.facingOffset = 0
 
@@ -41,6 +45,12 @@ export class Character
         this.setPhysical()
         this.setAnimations()
         this.setInputs()
+
+        // 地球 / 月球换模型（火箭状态变化时）
+        this.game.ticker.events.on('tick', () =>
+        {
+            this.updateRig()
+        }, 1)
 
         this.game.ticker.events.on('tick', () =>
         {
@@ -57,20 +67,84 @@ export class Character
 
     setVisual()
     {
-        const model = this.game.resources.characterModel.scene
+        // 地球用人类、月球用宇航员：两套模型共用同一副骨架和同一批动作，挂在同一个根节点下切换
+        this.rigs = {}
+        this.object3D = new THREE.Group()
+        this.object3D.visible = false
 
-        // Prevent wrong culling with skinned meshes
-        model.traverse((child) =>
+        const rigsDescriptions = [
+            [ 'earth', this.game.resources.characterModel ],
+            [ 'moon', this.game.resources.characterModelMoon ]
+        ]
+
+        for(const [ name, resource ] of rigsDescriptions)
         {
-            if(child.isMesh)
-                child.frustumCulled = false
-        })
+            if(! resource)
+                continue
+
+            const model = resource.scene
+
+            // Prevent wrong culling with skinned meshes
+            model.traverse((child) =>
+            {
+                if(child.isMesh)
+                    child.frustumCulled = false
+            })
+
+            model.visible = false
+            this.object3D.add(model)
+
+            this.rigs[name] = {
+                model: model,
+                resource: resource,
+                mixer: null,
+                animations: null
+            }
+        }
 
         this.object = this.game.objects.add({
-            model: model
+            model: this.object3D
         })
-        this.object3D = this.object.visual.object3D
-        this.object3D.visible = false
+    }
+
+    /**
+     * 切换到指定模型（'earth' | 'moon'）：隐藏另一套，换上对应的 mixer 与动作
+     */
+    setRig(_name)
+    {
+        const rig = this.rigs[_name]
+
+        if(! rig || this.variant === _name)
+            return
+
+        for(const name in this.rigs)
+            this.rigs[name].model.visible = name === _name
+
+        this.variant = _name
+        this.mixer = rig.mixer
+        this.animations = rig.animations
+        this.current = null
+
+        if(this.active)
+            this.setAnimation('idle')
+    }
+
+    /**
+     * 是否在月球（含飞往月球途中）
+     */
+    get isOnMoon()
+    {
+        const travel = this.game.rocketTravel
+
+        return travel?.state === 'moon' || (travel?.state === 'flight' && travel?.destination === 'moon')
+    }
+
+    /**
+     * 火箭落点决定穿什么：在月球就是宇航员
+     */
+    updateRig()
+    {
+        this.setRig(this.isOnMoon ? 'moon' : 'earth')
     }
 
     setPhysical()
@@ -105,10 +179,6 @@ export class Character
 
     setAnimations()
     {
-        const resource = this.game.resources.characterModel
-
-        this.mixer = new THREE.AnimationMixer(resource.scene)
-
         // Clip names from the Universal Animation Library
         this.clipNames = {
             idle: 'Idle_Loop',
@@ -126,39 +196,56 @@ export class Character
             sprint: this.settings.sprintSpeed
         }
 
-        this.animations = {}
-
-        for(const name in this.clipNames)
+        // 两套模型各建一个 mixer，动作名一致，切换时只换 mixer
+        for(const name in this.rigs)
         {
-            const clip = THREE.AnimationClip.findByName(resource.animations, this.clipNames[name])
+            const rig = this.rigs[name]
 
-            if(! clip)
-                continue
+            rig.mixer = new THREE.AnimationMixer(rig.model)
+            rig.animations = {}
 
-            const action = this.mixer.clipAction(clip)
-            action.__name = name
-            this.animations[name] = action
+            for(const animationName in this.clipNames)
+            {
+                const clip = THREE.AnimationClip.findByName(rig.resource.animations, this.clipNames[animationName])
+
+                if(! clip)
+                    continue
+
+                const action = rig.mixer.clipAction(clip)
+                action.__name = animationName
+                rig.animations[animationName] = action
+            }
+
+            rig.mixer.addEventListener('finished', (event) =>
+            {
+                this.onAnimationFinished(event)
+            })
         }
 
-        this.mixer.addEventListener('finished', (event) =>
+        this.mixer = null
+        this.animations = {}
+        this.current = null
+        this.setRig('earth')
+    }
+
+    onAnimationFinished(event)
+    {
+        const name = event.action.__name
+
+        if(name === 'jumpStart')
         {
-            const name = event.action.__name
+            if(this.current !== 'jumpStart')
+                return
 
-            if(name === 'jumpStart')
-            {
-                if(this.current !== 'jumpStart')
-                    return
-
-                if(! this.grounded)
-                    this.setAnimation('jumpLoop')
-                else
-                    this.updateLocomotion()
-            }
-            else if(name === 'jumpLand' && this.current === 'jumpLand')
-            {
+            if(! this.grounded)
+                this.setAnimation('jumpLoop')
+            else
                 this.updateLocomotion()
-            }
-        })
+        }
+        else if(name === 'jumpLand' && this.current === 'jumpLand')
+        {
+            this.updateLocomotion()
+        }
     }
 
     setInputs()
@@ -230,6 +317,9 @@ export class Character
      */
     activateAt(position, rotationY = this.rotationY)
     {
+        // 先确认穿着：月球上放出来的必须是宇航员
+        this.updateRig()
+
         this.game.player.state = Player.STATE_LOCKED
 
         // Activate character
@@ -362,6 +452,11 @@ export class Character
 
         const delta = this.game.ticker.deltaScaled
 
+        // 月球上重力小、起步和刹车都更飘
+        const onMoon = this.isOnMoon
+        const gravity = onMoon ? this.settings.moonGravity : this.settings.gravity
+        const speedEasing = onMoon ? this.settings.moonSpeedEasing : this.settings.speedEasing
+
         /**
          * Inputs
          */
@@ -405,7 +500,7 @@ export class Character
             else if(this.game.inputs.actions.get('characterSlow').active)
                 targetSpeed = this.settings.walkSpeed
             else
-                targetSpeed = this.settings.jogSpeed
+                targetSpeed = this.settings.walkSpeed
 
             targetSpeed *= Math.min(1, inputLength)
         }
@@ -413,7 +508,7 @@ export class Character
         /**
          * Speed
          */
-        this.speed += (targetSpeed - this.speed) * Math.min(1, delta * this.settings.speedEasing)
+        this.speed += (targetSpeed - this.speed) * Math.min(1, delta * speedEasing)
 
         if(this.speed < 0.005)
             this.speed = 0
@@ -435,7 +530,7 @@ export class Character
 
         if(this.grounded && this.verticalVelocity <= 0 && jumpAction.active && ! this.jumpHeld)
         {
-            this.verticalVelocity = this.settings.jumpVelocity
+            this.verticalVelocity = onMoon ? this.settings.moonJumpVelocity : this.settings.jumpVelocity
             this.grounded = false
             this.fallStart = this.game.ticker.elapsed
 
@@ -447,7 +542,7 @@ export class Character
         /**
          * Gravity
          */
-        this.verticalVelocity += this.settings.gravity * delta
+        this.verticalVelocity += gravity * delta
 
         /**
          * Collisions
@@ -537,6 +632,9 @@ export class Character
             translation.z
         )
         this.object3D.quaternion.setFromAxisAngle(this.upAxis, this.rotationY + this.settings.facingOffset)
+
+        // 第一人称时镜头就在头里，模型得藏起来，否则会糊住整个屏幕
+        this.object3D.visible = ! this.game.view.firstPerson.active
 
         /**
          * View > Focus point

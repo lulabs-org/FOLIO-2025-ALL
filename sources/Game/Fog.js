@@ -22,6 +22,9 @@ export class Fog
         this.strength = rangeFogFactor(this.near, this.far)
         // this.strength = float(1)
 
+        // 手动画风覆盖（月球：黑天空 + 更远的雾）。为 null 时按昼夜正常算
+        this.override = null
+
         this.game.ticker.events.on('tick', () =>
         {
             this.update()
@@ -40,6 +43,16 @@ export class Fog
 
     update()
     {
+        // 月球：没有大气，天空纯黑、视野拉远（值由 RocketTravel 设置）
+        if(this.override)
+        {
+            this.colorA.value.copy(this.override.colorA)
+            this.colorB.value.copy(this.override.colorB)
+            this.near.value = this.override.near
+            this.far.value = this.override.far
+            return
+        }
+
         // Apply day cycles values
         const amplitude = this.game.view.optimalArea.farDistance - this.game.view.optimalArea.nearDistance
         this.colorA.value.copy(this.game.dayCycles.properties.fogColorA.value)

@@ -19,6 +19,9 @@ export class Lighting
         this.directionUniform = uniform(this.direction)
         this.colorUniform = uniform(color('#ffffff'))
         this.intensityUniform = uniform(1)
+        // 站点覆盖（月球）：白色太阳光 + 中性阴影。null = 跟随地球昼夜
+        this.override = null
+        this.overrideWasActive = false
         this.count = 1
         // 光照与阴影降频：每 2 帧更新一次（~30Hz）。光照方向由 dayCycles 缓慢驱动，
         // 阴影贴图重渲成本（顶点吞吐 + 填充）由此摊薄一半；动态物体影子最多滞后 2 帧（<34ms）。
@@ -225,6 +228,19 @@ export class Lighting
         // Apply day cycles values
         this.colorUniform.value.copy(this.game.dayCycles.properties.lightColor.value)
         this.intensityUniform.value = this.game.dayCycles.properties.lightIntensity.value
+
+        // 站点覆盖：月球没有大气散射，太阳白、影子中性（地球那套是暖光/紫影）
+        if(this.override)
+        {
+            this.colorUniform.value.copy(this.override.color)
+            this.intensityUniform.value = this.override.intensity
+            this.shadowColor.value = this.override.shadow
+        }
+        else if(this.overrideWasActive)
+        {
+            this.shadowColor.value = this.game.dayCycles.properties.shadowColor.value
+        }
+        this.overrideWasActive = !!this.override
 
         // 触发阴影贴图重渲（autoUpdate=false 时必须手动置位）
         this.light.shadow.needsUpdate = true

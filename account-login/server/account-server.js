@@ -20,6 +20,8 @@
 //   GET  /api/me         Header: Authorization: Bearer t  -> { ok, user, progress }
 //   GET  /api/ping                                       -> { ok, service }（登录界面的状态灯用）
 //   POST /api/progress   Header: Bearer + { progress }    -> { ok }
+//   POST /api/account/username  Bearer + { currentPassword, username }    -> { ok, user }
+//   POST /api/account/password  Bearer + { currentPassword, newPassword } -> { ok }
 // 积分（账号就是积分账户，仅登录后可用）：
 //   GET  /api/points                     Header: Bearer  -> { ok, user, balance, ledger }
 //   GET  /api/points/leaderboard         Header: Bearer  -> { ok, players, count, me }
@@ -853,6 +855,128 @@ async function apiMe(request, response)
     sendJson(response, 200, { ok: true, user: account, progress: readProgress(account.username) })
 }
 
+// ———— 修改用户名 / 密码（都要先用当前密码验明正身）————
+
+async function verifyCurrentPassword(account, password)
+{
+    const row = db.prepare('SELECT password_hash, salt FROM users WHERE username = ?').get(account.username)
+
+    if(!row)
+        return false
+
+    const hash = await hashPassword(String(password || '').slice(0, PASSWORD_MAX), row.salt)
+
+    return sameHash(hash, row.password_hash)
+}
+
+// 改用户名：users / sessions / 存档 / 钱包 / 流水一起搬过去，token 继续有效。
+// 前端改完会主动重连联机服务，让在线列表也用上新名字。
+async function apiChangeUsername(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const body = await readJsonBody(request)
+    const username = cleanUsername(body && body.username)
+
+    if(!username)
+        return sendJson(response, 400, { error: 'username' })
+
+    if(!await verifyCurrentPassword(account, body && body.currentPassword))
+        return sendJson(response, 401, { error: 'wrongPassword' })
+
+    const key = usernameKey(username)
+
+    if(key === account.username && username === account.nickname)
+        return sendJson(response, 400, { error: 'sameUsername' })
+
+    const existing = db.prepare('SELECT username FROM users WHERE username = ?').get(key)
+
+    if(existing && existing.username !== account.username)
+        return sendJson(response, 409, { error: 'registered' })
+
+    try
+    {
+        withTransaction(() =>
+        {
+            db.prepare('UPDATE users SET username = ?, display = ? WHERE username = ?')
+                .run(key, username, account.username)
+
+            db.prepare('UPDATE sessions SET username = ? WHERE username = ?')
+                .run(key, account.username)
+
+            db.prepare('UPDATE OR REPLACE progress SET username = ? WHERE username = ?')
+                .run(key, account.username)
+
+            db.prepare('UPDATE OR REPLACE wallets SET username = ?, updated_at = ? WHERE username = ?')
+                .run(key, Date.now(), account.username)
+
+            db.prepare('UPDATE point_ledger SET from_username = ? WHERE from_username = ?')
+                .run(key, account.username)
+
+            db.prepare('UPDATE point_ledger SET to_username = ? WHERE to_username = ?')
+                .run(key, account.username)
+        })
+    }
+    catch(error)
+    {
+        console.error('改用户名失败：', error && error.message)
+        return sendJson(response, 500, { error: 'server' })
+    }
+
+    loginFails.delete(account.username)
+    loginFails.delete(key)
+
+    const role = syncRole(key, account.role)
+
+    console.log(`✏️  用户名修改：${account.nickname} → ${username}`)
+
+    sendJson(response, 200, {
+        ok: true,
+        user: { username: key, nickname: username, role }
+    })
+}
+
+async function apiChangePassword(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const body = await readJsonBody(request)
+    const newPassword = cleanPassword(body && body.newPassword)
+
+    if(!newPassword)
+        return sendJson(response, 400, { error: 'password' })
+
+    if(!await verifyCurrentPassword(account, body && body.currentPassword))
+        return sendJson(response, 401, { error: 'wrongPassword' })
+
+    const weak = checkPasswordRules(account.username, newPassword)
+
+    if(weak)
+        return sendJson(response, 400, { error: weak })
+
+    const salt = crypto.randomBytes(16).toString('hex')
+    const passwordHash = await hashPassword(newPassword, salt)
+
+    db.prepare('UPDATE users SET password_hash = ?, salt = ?, password_print = ? WHERE username = ?')
+        .run(passwordHash, salt, passwordPrint(newPassword), account.username)
+
+    console.log(`🔑 密码已修改：${account.nickname}`)
+
+    sendJson(response, 200, { ok: true })
+}
+
 async function apiSaveProgress(request, response)
 {
     if(!db)
@@ -1605,6 +1729,12 @@ function handleRequest(request, response)
 
     if(request.method === 'GET' && pathname === '/api/me')
         return route(apiMe)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/account/username')
+        return route(apiChangeUsername)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/account/password')
+        return route(apiChangePassword)(request, response)
 
     // 安全测试专用（未配置环境变量时返回 404）
     if(request.method === 'GET' && pathname === '/api/security-test/accounts')

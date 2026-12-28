@@ -121,6 +121,10 @@ export class Server
         // On close
         socket.addEventListener('close', (event) =>
         {
+            // 主动重连时 this.socket 已经换成新连接：旧连接的收尾不要影响新连接
+            if(this.socket !== socket)
+                return
+
             this.connecting = false
             this.connected = false
             document.documentElement.classList.add('is-server-offline')
@@ -156,6 +160,34 @@ export class Server
         {
             // 由 close 统一收尾
         })
+    }
+
+    /**
+     * 主动重连：改了用户名之后，服务端要按新名字重新登记在线状态。
+     * 先换掉 this.socket 再关旧连接，旧连接的 close 回调就会直接跳过，不会误报离线。
+     */
+    reconnect()
+    {
+        this.started = true
+        this.connecting = false
+        this.connected = false
+
+        const socket = this.socket
+        this.socket = null
+
+        if(socket)
+        {
+            try
+            {
+                socket.close(4003, 'reconnect')
+            }
+            catch
+            {
+                // 已经断了就算了
+            }
+        }
+
+        this.connect()
     }
 
     onReceive(message)
