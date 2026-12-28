@@ -353,4 +353,5 @@ Map.TERRITORY_ZONES = [
     { name: '陈艾琳', color: '#d500f9', rect: { minX: -96,   maxX: -12,   minZ: -6,    maxZ: 46 } },
     { name: '黄骁',   color: '#b0bec5', rect: { minX: -94,   maxX: -74,   minZ: 81,    maxZ: 95 } },
     { name: '叶俊',   color: '#ff1744', rect: { minX: -42,   maxX: 10,    minZ: -8,    maxZ: 22 } },
+    { name: '张老师', color: '#ff6d00', rect: { minX: -27,   maxX: -7,    minZ: -72,   maxZ: -42 } },
 ]

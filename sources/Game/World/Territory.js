@@ -12,6 +12,7 @@ import { Game } from '../Game.js'
  * - 空气墙：`wall.height` 在每件栏杆正上方再叠一段无视觉的碰撞盒，拦住「一跳就翻进来」
  * - 水下裙边：`wall.depth` 在每件栏杆正下方再叠一段无视觉碰撞盒，扎进海底以下，拦住「从海里贴着海底穿到围栏下面进来」
  * - 门：`gates` 支持多扇门。写 `{ auto: "midpoints", width }` 自动在四条边的中点各开一扇（共 4 扇，改 rect 会自动跟）；也可写 `[{x,z,width},…]` 或旧的单个 `{x,z,width}`。落进任一门圈的件直接不摆（碰撞箱、空气墙、裙边跟着件一起没有）
+ * - 单块领地可自带 `gates`：只作用于该矩形，不影响顶层 `gates`（须翊恒）及其他未单独配门的领地
  * - 出生点：`spawn` 把 glb 里写死的命名 respawn 点（默认 landing）的坐标覆盖成指定 x/z（`applySpawn`，数据驱动、不动二进制模型）
  * - 领地列表：`territories` 数组每项 name/rect/fence/label，逐块摆围栏并在地图标注；轨道旁的件自动留 gap 让火车过
  * - 改范围/密度/门/碰撞/领地列表：只改 territory.json，无需动代码；重跑 scripts/territory-prepare.js 换件
@@ -87,6 +88,11 @@ export class Territory
 
         for(const territory of territories)
         {
+            // 单块领地可自带 gates；未配置时继续用顶层 gates，保持须翊恒/陈艾琳原行为
+            const previousGates = this.gates
+            if(territory.gates)
+                this.gates = this.buildGates(territory.gates, territory.rect)
+
             if(territory.fence ?? true)
             {
                 const points = this.getPerimeterPoints(territory.rect, step, description)
@@ -107,6 +113,8 @@ export class Territory
 
             if((territory.label ?? true) && territory.name && this.game.map)
                 this.game.map.addTerritoryLabel(territory)
+
+            this.gates = previousGates
         }
 
         this.setDebug()
