@@ -30,6 +30,8 @@ import { Benches } from './Benches.js'
 import { Scenery } from './Scenery.js'
 import { Spiderman } from './Spiderman.js'
 import { Dog } from './Dog.js'
+import { CarFactory } from './CarFactory.js'
+import { CarFactoryService } from './CarFactoryService.js'
 import { PandoraFence } from './PandoraFence.js'
 import { Territory } from './Territory.js'
 import { Boats } from './Boats.js'
@@ -129,20 +131,24 @@ export class World
             // 地球用人类，月球用宇航员，两套模型骨架与动作一致
             [ 'characterModel', `character/man-rigged.glb${cb}`, 'gltf' ],
             [ 'characterModelMoon', `character/moon-man-rigged.glb${cb}`, 'gltf' ],
+            // Blender 自绑骨的星际战士（21 骨 + Walk / Run / Jump 三段动画）
+            [ 'marineModel', `player/marine.glb?v=4`, 'gltf' ],
             [ 'vehicle', `vehicle/revuelto${suffix}.glb${cb}`, 'gltf' ],
             [ 'areasModel', `areas/areas${suffix}.glb${cb}`, 'gltf' ],
             [ 'spidermanModel', `spiderman/spiderman${suffix}.glb${cb}`, 'gltf' ],
             [ 'dogModel', `dog/dog${suffix}.glb${cb}`, 'gltf' ],
+            [ 'carFactoryModel', `carFactory/carFactory.glb${cb}`, 'gltf' ],
         ]).then((resources) =>
         {
             this.game.resources = { ...resources, ...this.game.resources }
 
-            // 玩家角色：模型到位后填进 Character 的占位容器
-            if(resources.characterModel && this.game.character)
+            // 玩家角色：三套模型都建好（地球人类 / 月球宇航员 / 星际战士），由 Character 按设置显示其中一套
+            if(this.game.character)
+            {
                 this.game.character.setModel(resources.characterModel)
-
-            if(resources.characterModelMoon && this.game.character)
                 this.game.character.setModel(resources.characterModelMoon)
+                this.game.character.setModel(resources.marineModel)
+            }
 
             // 纯装饰模型：资源到位再建，失败就不出现，不影响玩法
             if(resources.spidermanModel && !this.spiderman)
@@ -153,6 +159,29 @@ export class World
 
             if(this.visualVehicle && this.visualVehicle.__progressiveStub)
                 this.visualVehicle = new VisualVehicle(resources.vehicle.scene)
+
+            // 造车厂：同样等渐进资源到位后再摆进场景
+            try
+            {
+                this.carFactory = new CarFactory(resources.carFactoryModel)
+            }
+            catch(error)
+            {
+                console.warn('[folio] 造车厂加载失败', error)
+            }
+
+            // 造车厂服务：4 个交互点 + 面板（依赖厂房位置与物理世界）
+            if(this.carFactory)
+            {
+                try
+                {
+                    this.carFactoryService = new CarFactoryService()
+                }
+                catch(error)
+                {
+                    console.warn('[folio] 造车厂服务初始化失败', error)
+                }
+            }
 
             if(!this.areasLoaded && !this.areasBuilding)
             {

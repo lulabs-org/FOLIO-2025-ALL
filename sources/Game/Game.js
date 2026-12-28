@@ -55,6 +55,8 @@ import gsap from 'gsap'
 import { Map } from './Map.js'
 import { Train } from './World/Train.js'
 import { Points } from './Points.js'
+import { Phone } from './Phone.js'
+import { AccountSecurity } from './AccountSecurity.js'
 import { RemotePlayers } from './RemotePlayers.js'
 
 export class Game
@@ -269,6 +271,8 @@ export class Game
         this.world.loadDeferredResources()
         this.remotePlayers = new RemotePlayers()
         this.points = new Points()
+        this.phone = new Phone()
+        this.accountSecurity = new AccountSecurity()
 
         // 指挥基地（AI 对话终端）：必须在 world.step(1) 之后——那时 floor / interactivePoints / materials 才都就绪
         this.commandBase = new CommandBase()
