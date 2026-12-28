@@ -30,11 +30,14 @@ import { Benches } from './Benches.js'
 import { Scenery } from './Scenery.js'
 import { Spiderman } from './Spiderman.js'
 import { Dog } from './Dog.js'
+import { CarFactory } from './CarFactory.js'
+import { CarFactoryService } from './CarFactoryService.js'
 import { PandoraFence } from './PandoraFence.js'
 import { Territory } from './Territory.js'
 import { Boats } from './Boats.js'
 import { COMMAND_BASE_CONFIG } from './commandBaseConfig.js'
 import { Agent } from './Agent.js'
+import { HumanNpc } from './HumanNpc.js'
 
 export class World
 {
@@ -99,6 +102,7 @@ export class World
             this.pandoraFence = new PandoraFence()
             this.territory = new Territory()
             this.agent = new Agent()
+            this.humanNpc = new HumanNpc()
 
             // 可驾驶的船：必须在 floor（要读地形顶点算水深）以及 player / interactivePoints / map 都建好之后
             this.boats = new Boats()
@@ -133,6 +137,7 @@ export class World
             [ 'areasModel', `areas/areas${suffix}.glb${cb}`, 'gltf' ],
             [ 'spidermanModel', `spiderman/spiderman${suffix}.glb${cb}`, 'gltf' ],
             [ 'dogModel', `dog/dog${suffix}.glb${cb}`, 'gltf' ],
+            [ 'carFactoryModel', `carFactory/carFactory.glb${cb}`, 'gltf' ],
         ]).then((resources) =>
         {
             this.game.resources = { ...resources, ...this.game.resources }
@@ -153,6 +158,29 @@ export class World
 
             if(this.visualVehicle && this.visualVehicle.__progressiveStub)
                 this.visualVehicle = new VisualVehicle(resources.vehicle.scene)
+
+            // 造车厂：同样等渐进资源到位后再摆进场景
+            try
+            {
+                this.carFactory = new CarFactory(resources.carFactoryModel)
+            }
+            catch(error)
+            {
+                console.warn('[folio] 造车厂加载失败', error)
+            }
+
+            // 造车厂服务：4 个交互点 + 面板（依赖厂房位置与物理世界）
+            if(this.carFactory)
+            {
+                try
+                {
+                    this.carFactoryService = new CarFactoryService()
+                }
+                catch(error)
+                {
+                    console.warn('[folio] 造车厂服务初始化失败', error)
+                }
+            }
 
             if(!this.areasLoaded && !this.areasBuilding)
             {
