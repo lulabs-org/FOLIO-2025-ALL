@@ -26,6 +26,8 @@
 //   POST /api/points/transfer            { to, amount }  -> { ok, amount, balance, peer }
 //   POST /api/points/mint                { to?, amount } -> { ok, amount, balance, target }（仅管理员）
 //   GET  /api/accounts?q=                Header: Bearer  -> { ok, accounts }（仅管理员）
+//   POST /api/advisor                    { messages }   -> { ok, reply }（指挥基地 AI）
+//   POST /api/dog                        { messages }   -> { ok, reply }（边牧「阿牧」NPC）
 // 错误码用名字回给前端（不暴露细节）：username / password / weakPassword / sameAsUsername /
 //   registered / notRegistered / wrongPassword / ip / auth / server
 
@@ -260,6 +262,30 @@ try
         CREATE INDEX IF NOT EXISTS sessions_username ON sessions (username);
         CREATE INDEX IF NOT EXISTS point_ledger_at ON point_ledger (at);
         CREATE INDEX IF NOT EXISTS wallets_balance ON wallets (balance);
+
+        -- 聊天：to_username 为空字符串是公共频道，否则是一对一私聊
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            at            INTEGER NOT NULL,
+            from_username TEXT NOT NULL,
+            to_username   TEXT NOT NULL DEFAULT '',
+            body          TEXT NOT NULL
+        );
+
+        -- 每个人读到哪条了，未读红点靠它算
+        CREATE TABLE IF NOT EXISTS chat_reads (
+            username TEXT PRIMARY KEY,
+            last_id  INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS chat_messages_to ON chat_messages (to_username, id);
+        CREATE INDEX IF NOT EXISTS chat_messages_from ON chat_messages (from_username, id);
+
+        -- 系统播报去重：同一件事在时间窗内只播一次（成就、升段、上下线）
+        CREATE TABLE IF NOT EXISTS chat_system_marks (
+            key TEXT PRIMARY KEY,
+            at  INTEGER NOT NULL
+        );
     `)
 
     addMissingColumns()
@@ -954,6 +980,266 @@ async function apiSaveProgress(request, response)
     sendJson(response, 200, { ok: true })
 }
 
+// ———— 聊天：公共频道 + @私聊 ————
+
+const CHAT_BODY_MAX = 200
+const CHAT_PAGE = 50
+
+// 只返回「这个人看得到」的消息：公共频道 + 自己收发的私聊
+function readChatMessages(username, sinceId, limit = CHAT_PAGE)
+{
+    return db.prepare(`
+        SELECT m.id, m.at, m.from_username, m.to_username, m.body,
+               f.display AS from_display, t.display AS to_display
+        FROM chat_messages m
+        LEFT JOIN users f ON f.username = m.from_username
+        LEFT JOIN users t ON t.username = m.to_username
+        WHERE m.id > ?
+          AND (m.to_username = '' OR m.from_username = ? OR m.to_username = ?)
+        ORDER BY m.id ASC
+        LIMIT ?
+    `).all(sinceId, username, username, limit)
+}
+
+function markChatRead(username, id)
+{
+    db.prepare(`
+        INSERT INTO chat_reads (username, last_id) VALUES (?, ?)
+        ON CONFLICT(username) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)
+    `).run(username, id)
+}
+
+function serializeChatMessage(row, username)
+{
+    return {
+        id: row.id,
+        at: row.at,
+        body: row.body,
+        mine: row.from_username === username,
+        from: { username: row.from_username, name: row.from_display || row.from_username },
+        to: row.to_username ? { username: row.to_username, name: row.to_display || row.to_username } : null,
+    }
+}
+
+// GET /api/chat?since=<id>：增量拉消息，拉完顺手记为已读
+async function apiChatList(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    let since = 0
+
+    try
+    {
+        since = Math.max(0, Math.round(Number(new URL(request.url, 'http://localhost').searchParams.get('since')) || 0))
+    }
+    catch
+    {
+        since = 0
+    }
+
+    const rows = readChatMessages(account.username, since)
+    const messages = rows.map((row) => serializeChatMessage(row, account.username))
+
+    if(messages.length)
+        markChatRead(account.username, messages[messages.length - 1].id)
+
+    sendJson(response, 200, { ok: true, me: account.username, messages })
+}
+
+// POST /api/chat { body, to? }：to 为空就是公共频道，填了就是私聊
+async function apiChatSend(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const payload = await readJsonBody(request)
+    const text = String(payload && payload.body || '').replace(/[\r\n\t]+/g, ' ').trim()
+
+    if(!text || text.length > CHAT_BODY_MAX)
+        return sendJson(response, 400, { error: 'body' })
+
+    let to = ''
+    const rawTo = String(payload && payload.to || '').trim()
+
+    if(rawTo)
+    {
+        const target = resolveAccount(rawTo)
+
+        if(!target)
+            return sendJson(response, 404, { error: 'notRegistered' })
+
+        if(target.username === account.username)
+            return sendJson(response, 400, { error: 'self' })
+
+        to = target.username
+    }
+
+    const at = Date.now()
+    const info = db.prepare('INSERT INTO chat_messages (at, from_username, to_username, body) VALUES (?, ?, ?, ?)')
+        .run(at, account.username, to, text)
+
+    const id = Number(info.lastInsertRowid)
+    markChatRead(account.username, id)
+
+    console.log(`💬 ${account.nickname}${to ? ' → ' + to : '（公共）'}：${text.slice(0, 40)}`)
+
+    sendJson(response, 200, {
+        ok: true,
+        message: serializeChatMessage({ id, at, from_username: account.username, to_username: to, body: text, from_display: account.nickname, to_display: to }, account.username),
+    })
+}
+
+// GET /api/chat/unread：徽章红点的数字
+async function apiChatUnread(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const row = db.prepare('SELECT last_id FROM chat_reads WHERE username = ?').get(account.username)
+    const lastId = row ? row.last_id : 0
+    const total = db.prepare(`
+        SELECT COUNT(*) AS count FROM chat_messages
+        WHERE id > ? AND from_username != ? AND (to_username = '' OR to_username = ?)
+    `).get(lastId, account.username, account.username)
+
+    sendJson(response, 200, { ok: true, count: Number(total.count), lastId })
+}
+
+// POST /api/chat/read { id }：打开面板时把红点清掉
+async function apiChatRead(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const payload = await readJsonBody(request)
+    const id = Math.max(0, Math.round(Number(payload && payload.id) || 0))
+
+    if(id)
+        markChatRead(account.username, id)
+
+    sendJson(response, 200, { ok: true })
+}
+
+// ———— 系统播报（成就 / 升段 / 上下线）————
+
+const SYSTEM_ACCOUNT = '__system__'
+
+// 与 sources/Game/PointsConfig.js 的 TIERS 保持一致（后端不引前端模块，改阈值要两边一起动）
+const TIER_STEPS = [
+    { at: 0, name: 'Rookie' },
+    { at: 400, name: 'Rover' },
+    { at: 1500, name: 'Drifter' },
+    { at: 4500, name: 'Ace' },
+    { at: 12000, name: 'Legend' },
+    { at: 30000, name: 'Mythic' },
+]
+
+function tierNameOf(points)
+{
+    let name = TIER_STEPS[0].name
+
+    for(const step of TIER_STEPS)
+        if(points >= step.at)
+            name = step.name
+
+    return name
+}
+
+// 事件在窗口期内只放行一次，返回是否应该播
+function markSystemEvent(key, windowMs)
+{
+    const now = Date.now()
+    const row = db.prepare('SELECT at FROM chat_system_marks WHERE key = ?').get(key)
+
+    if(row && now - row.at < windowMs)
+        return false
+
+    db.prepare(`
+        INSERT INTO chat_system_marks (key, at) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET at = excluded.at
+    `).run(key, now)
+
+    return true
+}
+
+// POST /api/chat/system { kind: 'online' | 'offline' | 'tier' }
+// 只允许以自己的名义播报；落库时统一记成 __system__ 的公共消息，前端渲染成居中灰字
+async function apiChatSystem(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const payload = await readJsonBody(request)
+    const kind = String(payload && payload.kind || '')
+    const name = account.nickname
+    let text = ''
+
+    if(kind === 'online' || kind === 'offline')
+    {
+        if(!markSystemEvent(`${kind}:${account.username}`, 10 * 60 * 1000))
+            return sendJson(response, 200, { ok: true, skipped: true })
+
+        text = `${name} ${kind === 'online' ? '上线了' : '离开了'}`
+    }
+    else if(kind === 'tier')
+    {
+        const wallet = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(account.username)
+        const tier = tierNameOf(wallet ? Number(wallet.balance) : 0)
+
+        if(!markSystemEvent(`tier:${account.username}:${tier}`, 24 * 60 * 60 * 1000))
+            return sendJson(response, 200, { ok: true, skipped: true })
+
+        text = `${name} 达到了 ${tier}`
+    }
+    else
+    {
+        return sendJson(response, 400, { error: 'kind' })
+    }
+
+    const at = Date.now()
+    const info = db.prepare('INSERT INTO chat_messages (at, from_username, to_username, body) VALUES (?, ?, ?, ?)')
+        .run(at, SYSTEM_ACCOUNT, '', text)
+
+    sendJson(response, 200, {
+        ok: true,
+        message: serializeChatMessage({
+            id: Number(info.lastInsertRowid),
+            at,
+            from_username: SYSTEM_ACCOUNT,
+            to_username: '',
+            body: text,
+            from_display: null,
+            to_display: null,
+        }, account.username),
+    })
+}
+
 // ———— 积分（账号就是积分账户）————
 
 function requireAccount(request, response)
@@ -1005,10 +1291,11 @@ function readLedger(limit = LEDGER_LIMIT)
 
 function readLeaderboard(limit = 50)
 {
+    // 管理员固定垫底：先按「玩家 → 管理员」分组，组内再按余额降序、注册时间升序
     return db.prepare(`
         SELECT u.username, u.display, u.role AS role, w.balance
         FROM users u JOIN wallets w ON w.username = u.username
-        ORDER BY w.balance DESC, u.created_at ASC
+        ORDER BY (COALESCE(u.role, 'player') = 'admin') ASC, w.balance DESC, u.created_at ASC
         LIMIT ?
     `).all(limit).map((row, index) => ({
         rank: index + 1,
@@ -1020,20 +1307,33 @@ function readLeaderboard(limit = 50)
 }
 
 // 自己的名次与总人数：不依赖前 N 名列表，100 名开外也能显示正确排名
+// 排序规则与 readLeaderboard 一致：管理员排在所有玩家之后，同组内余额高的在前。
 function readRank(username, balance)
 {
-    // 与 readLeaderboard 的排序保持一致：余额高的在前，同分按注册时间早的在前
+    const me = db.prepare('SELECT role, created_at FROM users WHERE username = ?').get(username)
+    const isAdmin = me ? me.role === 'admin' : false
+    const createdAt = me ? me.created_at : 0
+
     const total = db.prepare(`
         SELECT COUNT(*) AS count
         FROM users u JOIN wallets w ON w.username = u.username
     `).get()
 
-    const above = db.prepare(`
-        SELECT COUNT(*) AS count
-        FROM users u JOIN wallets w ON w.username = u.username
-        WHERE w.balance > ?
-           OR (w.balance = ? AND u.created_at < (SELECT created_at FROM users WHERE username = ?))
-    `).get(balance, balance, username)
+    // 排在我前面的人数：玩家之间比余额和注册时间；
+    // 管理员额外把「所有玩家」都算在前面，所以名次永远落在玩家之后。
+    const above = isAdmin
+        ? db.prepare(`
+            SELECT COUNT(*) AS count
+            FROM users u JOIN wallets w ON w.username = u.username
+            WHERE COALESCE(u.role, 'player') <> 'admin'
+               OR (w.balance > ? OR (w.balance = ? AND u.created_at < ?))
+        `).get(balance, balance, createdAt)
+        : db.prepare(`
+            SELECT COUNT(*) AS count
+            FROM users u JOIN wallets w ON w.username = u.username
+            WHERE COALESCE(u.role, 'player') <> 'admin'
+              AND (w.balance > ? OR (w.balance = ? AND u.created_at < ?))
+        `).get(balance, balance, createdAt)
 
     return {
         rank: Number(above ? above.count : 0) + 1,
@@ -1468,6 +1768,99 @@ async function apiAdvisor(request, response)
     }
 }
 
+// ── 边牧「阿牧」NPC（DeepSeek 代理）────────────────────────────────────
+// 竹围栏里那只狗：前端把最近几条对话发到 /api/dog，这里补上「狗的人设」再转发 DeepSeek。
+// 和指挥基地共用同一套 DEEPSEEK_* 配置，key 只留在服务端。
+const DOG_MAX_TURNS = 10          // 只带最近这么多条上下文
+const DOG_MAX_CHARS = 600         // 单条消息截断上限
+const DOG_MIN_INTERVAL = 1200     // 同一 IP 两次提问最小间隔(ms)
+const dogLast = new Map()         // ip -> 上次提问时间戳
+
+const DOG_SYSTEM_PROMPT = [
+    '你是「阿牧」，一只住在 3D 游戏世界竹林围栏里的边境牧羊犬 NPC，主人是唐一琳（Elim）。',
+    '性格：聪明、热情、有点小骄傲，喜欢夸自己的地盘和嗅觉，偶尔用括号描述动作，比如（摇尾巴）（歪头）（原地转圈）。',
+    '回答要求：1) 用与提问者相同的语言回答（中文提问用中文，英文提问用英文）；',
+    '2) 非常简短口语化，一般 1 到 3 句，最多 60 个字，像狗在说话而不是客服；',
+    '3) 偶尔在句首或句尾加一声「汪」，但别每句都加；',
+    '4) 可以回答简单的常识、数学、英语小问题，也能给玩家加油打气；',
+    '5) 遇到违法、危险或越界的请求，用狗的方式婉拒并把话题带回来。',
+    '不要提到自己是 AI 或语言模型，也不要输出 markdown 和列表。',
+].join('')
+
+async function apiDogChat(request, response)
+{
+    const key = process.env.DEEPSEEK_API_KEY
+
+    if(!key)
+        return sendJson(response, 503, { error: 'noKey', message: '服务器还没配置 DEEPSEEK_API_KEY，阿牧暂时不会说话（但还会摇尾巴）。' })
+
+    // 同一 IP 问太快就挡一下
+    const ip = request.socket.remoteAddress || 'unknown'
+    const now = Date.now()
+
+    if(now - (dogLast.get(ip) || 0) < DOG_MIN_INTERVAL)
+        return sendJson(response, 429, { error: 'tooFast', message: '汪…你问得太快了，让我先喘口气。' })
+
+    dogLast.set(ip, now)
+
+    const body = await readJsonBody(request)
+    let messages = Array.isArray(body && body.messages) ? body.messages : []
+
+    messages = messages
+        .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+        .slice(- DOG_MAX_TURNS)
+        .map((m) => ({ role: m.role, content: m.content.slice(0, DOG_MAX_CHARS) }))
+
+    if(messages.length === 0 || messages[messages.length - 1].role !== 'user')
+        return sendJson(response, 400, { error: 'badRequest' })
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 30000)
+
+    try
+    {
+        const upstream = await fetch(ADVISOR_URL, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${key}`,
+            },
+            body: JSON.stringify({
+                model: ADVISOR_MODEL,
+                messages: [{ role: 'system', content: DOG_SYSTEM_PROMPT }, ...messages],
+                temperature: 0.9,
+                max_tokens: 200,
+                stream: false,
+            }),
+        })
+
+        const json = await upstream.json().catch(() => null)
+
+        if(!upstream.ok)
+        {
+            console.error('DeepSeek 上游错误（狗）', upstream.status, json && json.error)
+            return sendJson(response, 502, { error: 'upstream', message: '阿牧被远处的雷声吓到了，等下再问一次。' })
+        }
+
+        const reply = json && json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content
+
+        if(!reply)
+            return sendJson(response, 502, { error: 'empty', message: '阿牧歪着头没听懂，再问一次试试。' })
+
+        return sendJson(response, 200, { ok: true, reply: String(reply).trim() })
+    }
+    catch(error)
+    {
+        console.error('dog chat 出错：', error && error.message)
+        return sendJson(response, 504, { error: 'timeout', message: '阿牧跑太远没听见，再叫它一次。' })
+    }
+    finally
+    {
+        clearTimeout(timer)
+    }
+}
+
 function handleRequest(request, response)
 {
     let pathname = ''
@@ -1494,6 +1887,21 @@ function handleRequest(request, response)
         return route(apiMe)(request, response)
 
     // 积分：账号就是积分账户，余额与流水都存在这个库里
+    if(request.method === 'GET' && pathname === '/api/chat')
+        return route(apiChatList)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/chat')
+        return route(apiChatSend)(request, response)
+
+    if(request.method === 'GET' && pathname === '/api/chat/unread')
+        return route(apiChatUnread)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/chat/read')
+        return route(apiChatRead)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/chat/system')
+        return route(apiChatSystem)(request, response)
+
     if(request.method === 'GET' && pathname === '/api/points')
         return route(apiPoints)(request, response)
 
@@ -1516,6 +1924,10 @@ function handleRequest(request, response)
     // 指挥基地 AI：把玩家提问转发给 DeepSeek（key 只在本服务端）
     if(request.method === 'POST' && pathname === '/api/advisor')
         return route(apiAdvisor)(request, response)
+
+    // 边牧「阿牧」：同一个 DeepSeek 代理，换一套狗的人设
+    if(request.method === 'POST' && pathname === '/api/dog')
+        return route(apiDogChat)(request, response)
 
     return sendJson(response, 404, { error: 'notFound' })
 }
