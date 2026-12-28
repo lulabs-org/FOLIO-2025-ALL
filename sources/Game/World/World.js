@@ -125,8 +125,10 @@ export class World
         const cb = '?cb=1'
 
         this.game.resourcesLoader.load([
-            // 角色模型最大（约 6.5MB），排在最前面先下载，下车时基本已就绪
-            [ 'characterModel', `character/character${suffix}.glb${cb}`, 'gltf' ],
+            // 角色模型最大，排在最前面先下载，下车时基本已就绪
+            // 地球用人类，月球用宇航员，两套模型骨架与动作一致
+            [ 'characterModel', `character/man-rigged.glb${cb}`, 'gltf' ],
+            [ 'characterModelMoon', `character/moon-man-rigged.glb${cb}`, 'gltf' ],
             [ 'vehicle', `vehicle/revuelto${suffix}.glb${cb}`, 'gltf' ],
             [ 'areasModel', `areas/areas${suffix}.glb${cb}`, 'gltf' ],
             [ 'spidermanModel', `spiderman/spiderman${suffix}.glb${cb}`, 'gltf' ],
@@ -138,6 +140,9 @@ export class World
             // 玩家角色：模型到位后填进 Character 的占位容器
             if(resources.characterModel && this.game.character)
                 this.game.character.setModel(resources.characterModel)
+
+            if(resources.characterModelMoon && this.game.character)
+                this.game.character.setModel(resources.characterModelMoon)
 
             // 纯装饰模型：资源到位再建，失败就不出现，不影响玩法
             if(resources.spidermanModel && !this.spiderman)
