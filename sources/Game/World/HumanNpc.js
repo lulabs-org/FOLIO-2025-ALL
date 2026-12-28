@@ -98,6 +98,9 @@ export class HumanNpc
         this.farewellCooldown = 0
         this.honkCooldown = 0
 
+        // 小地图上的定位图标（Map 还没建好，第一帧再补）
+        this.mapMarker = null
+
         this.setAnchor()
         this.setVisual()
         this.setCollision()
@@ -665,6 +668,37 @@ export class HumanNpc
     }
 
     // 轮流说话，避免连按 E 重复同一句
+    /**
+     * 小地图上的定位图标：跟她在地图上的其它标注一样，用 .location 那套图钉 + 名牌，
+     * 点一下只关地图（不像造车厂那样能传送，NPC 得自己走过去找）。
+     */
+    createMapMarker()
+    {
+        const map = this.game.map
+
+        if(!map || !map.element || !map.registerPoint)
+            return
+
+        const element = document.createElement('div')
+        element.classList.add('location', 'is-npc')
+        element.innerHTML = /* html */`
+            <div class="pin"></div>
+            <div class="name-container">
+                <div class="name">MIRA</div>
+            </div>
+        `
+
+        map.element.append(element)
+        map.registerPoint(element, this.anchor.x, this.anchor.z, 0, 0, true)
+
+        element.addEventListener('click', () =>
+        {
+            this.game.modals.close()
+        })
+
+        this.mapMarker = element
+    }
+
     talk()
     {
         // 按玩家当下的处境挑台词：在车里就聊车，走路就聊走路
@@ -862,6 +896,10 @@ export class HumanNpc
             this.showLine(GREETINGS[this.greetIndex % GREETINGS.length])
             this.greetIndex++
         }
+
+        // 小地图图标：Map 建好后补上（只建一次，锚点固定不动）
+        if(!this.mapMarker)
+            this.createMapMarker()
 
         // 待机小动作：没人靠近时每隔 8~15 秒换一个姿势；一有人靠近就立刻回正
         if(!this.waving && !this.fidgeting && distance > 9 && elapsed > this.fidgetAt)
