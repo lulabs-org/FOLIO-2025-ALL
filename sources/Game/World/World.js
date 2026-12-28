@@ -127,8 +127,10 @@ export class World
         const cb = '?cb=1'
 
         this.game.resourcesLoader.load([
-            // 角色模型最大（约 6.5MB），排在最前面先下载，下车时基本已就绪
-            [ 'characterModel', `character/character${suffix}.glb${cb}`, 'gltf' ],
+            // 角色模型最大，排在最前面先下载，下车时基本已就绪
+            // 地球用人类，月球用宇航员，两套模型骨架与动作一致
+            [ 'characterModel', `character/man-rigged.glb${cb}`, 'gltf' ],
+            [ 'characterModelMoon', `character/moon-man-rigged.glb${cb}`, 'gltf' ],
             // Blender 自绑骨的星际战士（21 骨 + Walk / Run / Jump 三段动画）
             [ 'marineModel', `player/marine.glb?v=4`, 'gltf' ],
             [ 'vehicle', `vehicle/revuelto${suffix}.glb${cb}`, 'gltf' ],
@@ -140,9 +142,13 @@ export class World
         {
             this.game.resources = { ...resources, ...this.game.resources }
 
-            // 玩家角色：按设置里选的角色取模型（星际战士 / 岛屿默认角色）
+            // 玩家角色：三套模型都建好（地球人类 / 月球宇航员 / 星际战士），由 Character 按设置显示其中一套
             if(this.game.character)
-                this.game.character.setModel(this.game.character.getModelResource())
+            {
+                this.game.character.setModel(resources.characterModel)
+                this.game.character.setModel(resources.characterModelMoon)
+                this.game.character.setModel(resources.marineModel)
+            }
 
             // 纯装饰模型：资源到位再建，失败就不出现，不影响玩法
             if(resources.spidermanModel && !this.spiderman)

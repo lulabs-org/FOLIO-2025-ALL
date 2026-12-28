@@ -60,8 +60,33 @@ export class Character
         this.settings.rotationEasing = 12
         this.settings.jumpVelocity = 5.2
         this.settings.gravity = - 9.81
+        // 月球：重力约为地球的 1/6，起跳速度压低，换来更长的滞空和飘着走的感觉
+        this.settings.moonGravity = - 1.62
+        this.settings.moonJumpVelocity = 2.2
+        this.settings.moonSpeedEasing = 3.2
         this.settings.enterDistance = 5
         this.settings.facingOffset = 0
+
+        /**
+         * 每个槽位按顺序找第一个存在的片段：
+         * 默认角色是 Universal Animation Library 的命名（Idle_Loop / Walk_Loop …），
+         * 自己绑骨的模型（static/player/marine.glb）只有 Walk / Run / Jump 三条。
+         */
+        this.clipNames = {
+            idle: [ 'Idle_Loop', 'Idle' ],
+            walk: [ 'Walk_Loop', 'Walk' ],
+            jog: [ 'Jog_Fwd_Loop', 'Jog', 'Run' ],
+            sprint: [ 'Sprint_Loop', 'Sprint', 'Run' ],
+            jumpStart: [ 'Jump_Start', 'Jump' ],
+            jumpLoop: [ 'Jump_Loop' ],
+            jumpLand: [ 'Jump_Land' ]
+        }
+
+        this.referenceSpeeds = {
+            walk: this.settings.walkSpeed,
+            jog: this.settings.jogSpeed,
+            sprint: this.settings.sprintSpeed
+        }
 
         this.upAxis = new THREE.Vector3(0, 1, 0)
         this.position = new THREE.Vector3()
@@ -69,6 +94,12 @@ export class Character
         this.setVisual()
         this.setPhysical()
         this.setInputs()
+
+        // 地球/月球换模型（火箭状态变化时）
+        this.game.ticker.events.on('tick', () =>
+        {
+            this.updateRig()
+        }, 1)
 
         this.game.ticker.events.on('tick', () =>
         {
@@ -85,8 +116,10 @@ export class Character
 
     setVisual()
     {
-        // 角色模型约 6.5MB，改为进入后再加载：先挂一个空容器占位，
-        // 模型到位后由 setModel() 填进来，避免首屏等这个大文件。
+        // 地球人类与月球宇航员共用同一副骨架和同一批动作，两套模型都挂在
+        // modelGroup 下，按火箭状态切换显示。模型仍然后加载，避免首屏等大文件。
+        this.rigs = {}
+        this.variant = null
         this.modelGroup = new THREE.Group()
 
         this.object = this.game.objects.add({
@@ -95,19 +128,22 @@ export class Character
         this.object3D = this.object.visual.object3D
         this.object3D.visible = false
 
-        const resource = this.game.resources.characterModel
-
-        if(resource)
-            this.setModel(resource)
+        this.setModel(this.game.resources.characterModel)
+        this.setModel(this.game.resources.characterModelMoon)
+        this.setModel(this.game.resources.marineModel)
     }
 
     setModel(resource)
     {
-        if(!resource || this.modelApplied)
+        if(!resource)
             return
 
-        this.modelApplied = true
-        this.currentModelResource = resource
+        const variant = resource === this.game.resources.characterModelMoon ? 'moon'
+            : resource === this.game.resources.marineModel ? 'marine'
+            : 'earth'
+
+        if(this.rigs[variant])
+            return
 
         const model = resource.scene
         const isCustomModel = resource === this.game.resources.playerModel
@@ -173,12 +209,56 @@ export class Character
             }
         })
 
-        // 单独一层姿态容器：自定义模型没有骨骼时，用它做程序化跑动
-        this.poseGroup = new THREE.Group()
-        this.poseGroup.add(model)
-        this.modelGroup.add(this.poseGroup)
+        model.visible = false
+        this.modelGroup.add(model)
 
-        this.setAnimations(resource)
+        // 每个变体各自一个 mixer，动作名一致，切换时只换 mixer
+        const mixer = new THREE.AnimationMixer(model)
+        const animations = {}
+
+        for(const name in this.clipNames)
+        {
+            // 每个槽位按顺序找第一个存在的片段：默认角色用 Universal Animation Library
+            // 的命名（Idle_Loop / Walk_Loop …），自绑骨的星际战士只有 Walk / Run / Jump
+            const candidates = Array.isArray(this.clipNames[name]) ? this.clipNames[name] : [ this.clipNames[name] ]
+            const clip = candidates
+                .map((clipName) => THREE.AnimationClip.findByName(resource.animations, clipName))
+                .find(Boolean)
+
+            if(! clip)
+                continue
+
+            const action = mixer.clipAction(clip)
+            action.__name = name
+            animations[name] = action
+        }
+
+        /**
+         * 没有待机片段时补一条空动作。不补的话 setAnimation('idle') 会直接返回，
+         * 上一个走路动作永远不淡出——人停下还在原地迈腿。
+         * 空动作没有任何轨道，播放后骨架自然回到绑定姿态（我们绑的就是站立持枪姿态）。
+         */
+        if(! animations.idle)
+        {
+            const action = mixer.clipAction(new THREE.AnimationClip('Idle_Empty', 1, []))
+            action.__name = 'idle'
+            animations.idle = action
+        }
+
+        mixer.addEventListener('finished', (event) =>
+        {
+            this.onAnimationFinished(event)
+        })
+
+        this.rigs[variant] = {
+            model: model,
+            mixer: mixer,
+            animations: animations
+        }
+
+        // 第一套模型到位就直接穿上
+        if(! this.variant)
+            this.setRig(variant)
 
         // 模型到位时如果人已经下车了，补上待机动作
         if(this.active)
@@ -186,33 +266,50 @@ export class Character
     }
 
     /**
-     * 运行时换角色（设置面板里切换）：先把旧模型和旧动作拆干净，
-     * 再走一遍 setModel —— setModel 自己带 modelApplied 闸门，不清就换不动。
+     * 切换到指定模型（'earth' | 'moon' | 'marine'）：隐藏其它几套，换上对应的 mixer 与动作
      */
-    swapModel(resource)
+    setRig(name)
     {
-        if(!resource || resource === this.currentModelResource)
+        const rig = this.rigs[name]
+
+        if(! rig || this.variant === name)
             return
 
-        if(this.poseGroup)
-        {
-            this.poseGroup.removeFromParent()
-            this.poseGroup = null
-        }
+        for(const otherName in this.rigs)
+            this.rigs[otherName].model.visible = otherName === name
 
-        if(this.mixer)
-        {
-            this.mixer.stopAllAction()
-            this.mixer = null
-        }
-
-        this.animations = {}
+        this.variant = name
+        this.mixer = rig.mixer
+        this.animations = rig.animations
         this.current = null
-        this.modelApplied = false
-        this.proceduralPose = false
-        this.currentModelResource = null
 
-        this.setModel(resource)
+        if(this.active)
+            this.setAnimation('idle')
+    }
+
+    /**
+     * 是否在月球（含飞往月球途中）
+     */
+    get isOnMoon()
+    {
+        const travel = this.game.rocketTravel
+
+        return travel?.state === 'moon' || (travel?.state === 'flight' && travel?.destination === 'moon')
+    }
+
+    /**
+     * 穿哪套模型：设置里选了星际战士就用它，否则按火箭落点（地球人类 / 月球宇航员）
+     */
+    updateRig()
+    {
+        if(this.modelKey === 'marine' && this.rigs.marine)
+        {
+            this.setRig('marine')
+
+            return
+        }
+
+        this.setRig(this.isOnMoon ? 'moon' : 'earth')
     }
 
     // 某个角色键对应的资源：marine = 星际战士，其余回落到默认角色
@@ -223,7 +320,7 @@ export class Character
         if(key === 'marine' && resources.marineModel)
             return resources.marineModel
 
-        return resources.characterModel || resources.playerModel || null
+        return resources.characterModel || null
     }
 
     cycleModel()
@@ -241,7 +338,24 @@ export class Character
         }
         catch(error) {}
 
-        this.swapModel(this.getModelResource(key))
+        this.applyModelKey()
+    }
+
+    /**
+     * 按设置把模型穿上：选了星际战士就建/用它那套，否则回落到地球人类
+     */
+    applyModelKey()
+    {
+        if(this.modelKey === 'marine')
+        {
+            this.setModel(this.getModelResource('marine'))
+            this.setRig('marine')
+
+            return
+        }
+
+        this.setModel(this.getModelResource('classic'))
+        this.setRig(this.isOnMoon ? 'moon' : 'earth')
     }
 
     setPhysical()
@@ -274,81 +388,25 @@ export class Character
         this.position.copy(spawnPosition)
     }
 
-    setAnimations(resource = this.game.resources.characterModel)
+    onAnimationFinished(event)
     {
-        if(!resource)
-            return
+        const name = event.action.__name
 
-        this.mixer = new THREE.AnimationMixer(resource.scene)
-
-        /**
-         * 每个槽位按顺序找第一个存在的片段：
-         * 默认角色是 Universal Animation Library 的命名（Idle_Loop / Walk_Loop …），
-         * 自己绑骨的模型（static/player/marine.glb）只有 Walk / Run / Jump 三条。
-         */
-        this.clipNames = {
-            idle: [ 'Idle_Loop', 'Idle' ],
-            walk: [ 'Walk_Loop', 'Walk' ],
-            jog: [ 'Jog_Fwd_Loop', 'Jog', 'Run' ],
-            sprint: [ 'Sprint_Loop', 'Sprint', 'Run' ],
-            jumpStart: [ 'Jump_Start', 'Jump' ],
-            jumpLoop: [ 'Jump_Loop' ],
-            jumpLand: [ 'Jump_Land' ]
-        }
-
-        this.referenceSpeeds = {
-            walk: this.settings.walkSpeed,
-            jog: this.settings.jogSpeed,
-            sprint: this.settings.sprintSpeed
-        }
-
-        this.animations = {}
-
-        for(const name in this.clipNames)
+        if(name === 'jumpStart')
         {
-            const clip = this.clipNames[name]
-                .map((clipName) => THREE.AnimationClip.findByName(resource.animations, clipName))
-                .find(Boolean)
+            if(this.current !== 'jumpStart')
+                return
 
-            if(! clip)
-                continue
-
-            const action = this.mixer.clipAction(clip)
-            action.__name = name
-            this.animations[name] = action
-        }
-
-        /**
-         * 没有待机片段时补一条空动作。不补的话 setAnimation('idle') 会直接返回，
-         * 上一个走路动作永远不淡出——人停下还在原地迈腿。
-         * 空动作没有任何轨道，播放后骨架自然回到绑定姿态（我们绑的就是站立持枪姿态）。
-         */
-        if(! this.animations.idle)
-        {
-            const action = this.mixer.clipAction(new THREE.AnimationClip('Idle_Empty', 1, []))
-            action.__name = 'idle'
-            this.animations.idle = action
-        }
-
-        this.mixer.addEventListener('finished', (event) =>
-        {
-            const name = event.action.__name
-
-            if(name === 'jumpStart')
-            {
-                if(this.current !== 'jumpStart')
-                    return
-
-                if(! this.grounded)
-                    this.setAnimation('jumpLoop')
-                else
-                    this.updateLocomotion()
-            }
-            else if(name === 'jumpLand' && this.current === 'jumpLand')
-            {
+            // 自绑骨模型只有一整段 Jump，没有 Jump_Loop：直接回行走状态，别卡在最后一帧
+            if(! this.grounded && this.animations.jumpLoop)
+                this.setAnimation('jumpLoop')
+            else
                 this.updateLocomotion()
-            }
-        })
+        }
+        else if(name === 'jumpLand' && this.current === 'jumpLand')
+        {
+            this.updateLocomotion()
+        }
     }
 
     setInputs()
@@ -420,6 +478,9 @@ export class Character
      */
     activateAt(position, rotationY = this.rotationY)
     {
+        // 先确认穿着：月球上放出来的必须是宇航员
+        this.updateRig()
+
         this.game.player.state = Player.STATE_LOCKED
 
         // Activate character
@@ -515,7 +576,7 @@ export class Character
             return
         }
 
-        if(this.current === name)
+        if(this.current === name || ! this.animations || ! this.animations[name])
             return
 
         const action = this.animations[name]
@@ -590,7 +651,7 @@ export class Character
 
         this.setAnimation(name)
 
-        if(name !== 'idle' && this.animations[name])
+        if(name !== 'idle' && this.animations && this.animations[name])
             this.animations[name].timeScale = clamp(speed / this.referenceSpeeds[name], 0.5, 1.75)
     }
 
@@ -600,6 +661,11 @@ export class Character
             return
 
         const delta = this.game.ticker.deltaScaled
+
+        // 月球上重力小、起步和刹车都更飘
+        const onMoon = this.isOnMoon
+        const gravity = onMoon ? this.settings.moonGravity : this.settings.gravity
+        const speedEasing = onMoon ? this.settings.moonSpeedEasing : this.settings.speedEasing
 
         /**
          * Inputs
@@ -644,7 +710,7 @@ export class Character
             else if(this.game.inputs.actions.get('characterSlow').active)
                 targetSpeed = this.settings.walkSpeed
             else
-                targetSpeed = this.settings.jogSpeed
+                targetSpeed = this.settings.walkSpeed
 
             targetSpeed *= Math.min(1, inputLength)
         }
@@ -652,7 +718,7 @@ export class Character
         /**
          * Speed
          */
-        this.speed += (targetSpeed - this.speed) * Math.min(1, delta * this.settings.speedEasing)
+        this.speed += (targetSpeed - this.speed) * Math.min(1, delta * speedEasing)
 
         if(this.speed < 0.005)
             this.speed = 0
@@ -674,7 +740,7 @@ export class Character
 
         if(this.grounded && this.verticalVelocity <= 0 && jumpAction.active && ! this.jumpHeld)
         {
-            this.verticalVelocity = this.settings.jumpVelocity
+            this.verticalVelocity = onMoon ? this.settings.moonJumpVelocity : this.settings.jumpVelocity
             this.grounded = false
             this.fallStart = this.game.ticker.elapsed
 
@@ -686,7 +752,7 @@ export class Character
         /**
          * Gravity
          */
-        this.verticalVelocity += this.settings.gravity * delta
+        this.verticalVelocity += gravity * delta
 
         /**
          * Collisions
@@ -748,7 +814,8 @@ export class Character
         /**
          * Animations
          */
-        this.mixer.update(this.game.ticker.deltaScaled)
+        if(this.mixer)
+            this.mixer.update(this.game.ticker.deltaScaled)
 
         if(this.grounded)
         {
