@@ -28,6 +28,17 @@ const LINES = [
 
 const WAVE_COOLDOWN = 14
 
+// 主动打招呼时说的话（挥手的同时弹一句，比只挥手更像"看见你了"）
+const GREETINGS = [
+    '哟，新面孔。有想问的就按 E 叫我。',
+    '欢迎来到这片地界，别客气，随便逛。',
+    '需要指路吗？按 E 跟我说话。',
+    '小心脚下，往西边走可就是别人的地盘了。',
+]
+
+// 待机小动作：站着的时候隔一会儿换一个姿势
+const FIDGETS = [ 'armsCrossed', 'handsOnHips', 'scratchHead', 'pointAway', 'nod' ]
+
 // 往指定父节点挂一个投影网格，统一打开阴影
 function addMesh(parent, geometry, material, x = 0, y = 0, z = 0)
 {
@@ -56,7 +67,16 @@ export class HumanNpc
         this.waveCooldown = 0
         this.blinkAt = 3
         this.lineIndex = 0
+        this.greetIndex = 0
         this.modelReady = false
+
+        /**
+         * 待机小动作的叠加姿态：全部相对基础站姿，update() 里加到对应骨骼上。
+         * 这样它和呼吸、挥手互不干扰，挥手时也能直接把这几项拉回 0。
+         */
+        this.fidget = { armL: 0, armR: 0, armRx: 0, elbowL: 0, elbowR: 0, headX: 0, headZ: 0 }
+        this.fidgetAt = 4 + Math.random() * 4
+        this.fidgeting = false
 
         this.setAnchor()
         this.setVisual()
@@ -667,6 +687,60 @@ export class HumanNpc
             .to(this, { waveLift: 0, duration: 0.4, ease: 'power2.inOut' }, '-=0.06')
     }
 
+    /**
+     * 待机小动作：随机挑一个姿势，过渡过去、停一会儿再回正。
+     * 数值叠加在基础站姿上（见 update()），所以不会和呼吸、眨眼、挥手打架。
+     */
+    playFidget(name)
+    {
+        if(this.fidgeting || this.waving)
+            return
+
+        const poses = {
+            // 抱臂：两侧上臂内收、肘部大幅弯起，前臂叠在胸前
+            armsCrossed: { armL: 0.24, armR: - 0.24, elbowL: 1.3, elbowR: 1.3, headX: 0.05, headZ: 0 },
+            // 叉腰：肘部外撑、手收到腰侧
+            handsOnHips: { armL: - 0.34, armR: 0.34, elbowL: 1.45, elbowR: 1.45, headX: 0, headZ: - 0.05 },
+            // 挠头：右臂抬高、肘部折起，头微微歪
+            scratchHead: { armL: 0, armR: 0.92, armRx: - 0.24, elbowL: 0, elbowR: 1.52, headX: 0.12, headZ: 0.16 },
+            // 指远处：右臂前平举、肘部近乎伸直
+            pointAway: { armL: 0, armR: - 0.12, armRx: - 0.86, elbowL: 0, elbowR: 0.12, headX: - 0.06, headZ: 0 },
+            // 点头：只动头
+            nod: { armL: 0, armR: 0, armRx: 0, elbowL: 0, elbowR: 0, headX: 0.2, headZ: 0 },
+        }
+
+        const target = poses[name] || poses.handsOnHips
+
+        this.fidgeting = true
+
+        const timeline = gsap.timeline({
+            onComplete: () =>
+            {
+                this.fidgeting = false
+            },
+        })
+
+        timeline.to(this.fidget, { ...target, duration: 0.45, ease: 'power2.out' })
+
+        // 点头单独做成小幅抖动
+        if(name === 'nod')
+        {
+            timeline
+                .to(this.fidget, { headX: 0.02, duration: 0.16, yoyo: true, repeat: 3, ease: 'sine.inOut' }, '+=0.1')
+                .to(this.fidget, { headX: target.headX, duration: 0.16 }, '>')
+        }
+        else
+        {
+            timeline.to(this.fidget, { ...target, duration: 1.1 }, '+=0.9')
+        }
+
+        timeline.to(this.fidget, {
+            armL: 0, armR: 0, armRx: 0, elbowL: 0, elbowR: 0, headX: 0, headZ: 0,
+            duration: 0.5,
+            ease: 'power2.inOut',
+        })
+    }
+
     update()
     {
         const player = this.game.player
@@ -696,7 +770,8 @@ export class HumanNpc
         this.headPitch += (targetPitch - this.headPitch) * Math.min(1, delta * 4)
 
         this.head.rotation.y = this.headYaw
-        this.head.rotation.x = this.headPitch
+        this.head.rotation.x = this.headPitch + this.fidget.headX
+        this.head.rotation.z = this.fidget.headZ
 
         // 呼吸与重心：站着也别像木头
         const breath = Math.sin(elapsed * 1.7)
@@ -707,16 +782,16 @@ export class HumanNpc
         this.hips.position.x = Math.sin(elapsed * 0.62) * 0.008
 
         // 手臂：自然微摆 + 招手抬升（右臂），肘部再补一个微屈
-        this.armLeft.rotation.z = - 0.06 + Math.sin(elapsed * 1.7 + 0.5) * 0.03
+        this.armLeft.rotation.z = - 0.06 + Math.sin(elapsed * 1.7 + 0.5) * 0.03 + this.fidget.armL
         this.armLeft.rotation.x = Math.sin(elapsed * 1.7 + 1.1) * 0.02
 
-        this.armRight.rotation.z = 0.06 + Math.sin(elapsed * 1.7) * 0.03 + this.waveLift
-        this.armRight.rotation.x = Math.sin(elapsed * 1.7 + 0.3) * 0.02 - this.waveLift * 0.3
+        this.armRight.rotation.z = 0.06 + Math.sin(elapsed * 1.7) * 0.03 + this.waveLift + this.fidget.armR
+        this.armRight.rotation.x = Math.sin(elapsed * 1.7 + 0.3) * 0.02 - this.waveLift * 0.3 + this.fidget.armRx
 
         // 挥手：前臂随上臂抬起举到肩侧，手掌再左右摆动；手腕反向小幅跟着甩
-        this.elbowRight.rotation.z = this.waveLift * 1.58 + this.waveSwing
+        this.elbowRight.rotation.z = this.waveLift * 1.58 + this.waveSwing + this.fidget.elbowR
         this.wristRight.rotation.z = - this.waveSwing * 0.55
-        this.elbowLeft.rotation.z = Math.sin(elapsed * 1.7 + 2) * 0.02
+        this.elbowLeft.rotation.z = Math.sin(elapsed * 1.7 + 2) * 0.02 + this.fidget.elbowL
 
         // 围巾随风：三段链式延迟摆动
         for(let i = 0; i < this.scarfSegments.length; i++)
@@ -759,6 +834,17 @@ export class HumanNpc
         {
             this.waveCooldown = WAVE_COOLDOWN
             this.wave()
+
+            // 挥手的同时打个招呼，比干挥一下更像是看见你了
+            this.showLine(GREETINGS[this.greetIndex % GREETINGS.length])
+            this.greetIndex++
+        }
+
+        // 待机小动作：没人靠近时每隔 8~15 秒换一个姿势；一有人靠近就立刻回正
+        if(!this.waving && !this.fidgeting && distance > 9 && elapsed > this.fidgetAt)
+        {
+            this.fidgetAt = elapsed + 8 + Math.random() * 7
+            this.playFidget(FIDGETS[Math.floor(Math.random() * FIDGETS.length)])
         }
 
         // 名牌与影子
