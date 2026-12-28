@@ -5,11 +5,21 @@ import topLevelAwait from 'vite-plugin-top-level-await'
 import basicSsl from '@vitejs/plugin-basic-ssl'
 import { nodePolyfills } from 'vite-plugin-node-polyfills'
 
-export default {
+export default ({ mode }) =>
+{
+    // 生产构建一律不把开发机的 ws 地址烤进包：
+    // .env 里的 VITE_SERVER_URL 只给 dev / preview 用，构建时强制清空，
+    // 让 Server.js 退回同源 wss://域名/ws。否则一旦忘了清，线上所有玩家都会去连 127.0.0.1
+    const define = mode === 'production'
+        ? { 'import.meta.env.VITE_SERVER_URL': '""' }
+        : {}
+
+    return {
     root: 'sources/', // Sources files (typically where index.html is)
     envDir: '../',  // Directory where the env file is located
     publicDir: '../static/', // Path from "root" to static assets (files that are served as they are)
     base: './', // Public path (what's after the domain)
+    define,
     server:
     {
         // https: true,
@@ -73,4 +83,5 @@ export default {
         nodePolyfills(),
         // basicSsl()
     ]
+    }
 }

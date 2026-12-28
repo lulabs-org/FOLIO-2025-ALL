@@ -29,7 +29,7 @@
 //   POST /api/advisor                    { messages }   -> { ok, reply }（指挥基地 AI）
 //   POST /api/dog                        { messages }   -> { ok, reply }（边牧「阿牧」NPC）
 // 错误码用名字回给前端（不暴露细节）：username / password / weakPassword / sameAsUsername /
-//   registered / notRegistered / wrongPassword / locked / ip / auth / server
+//   registered / notRegistered / wrongPassword / ip / auth / server
 
 import http from 'node:http'
 import https from 'node:https'
@@ -100,6 +100,18 @@ const ADMIN_USERNAMES = new Set(
         .filter(Boolean)
 )
 
+// 账号视图：标记由服务端在登录 / 恢复会话时算好，前端不需要在构建时注入任何东西
+function getAccountView(account)
+{
+    const keyword = String(process.env.MISSILE_IMMUNE || process.env.VITE_MISSILE_IMMUNE || '').trim().toLowerCase()
+    const names = [ account.username, account.nickname ]
+
+    return {
+        ...account,
+        immune: keyword !== '' && names.some((name) => typeof name === 'string' && name.toLowerCase().includes(keyword))
+    }
+}
+
 // 积分转账 / 加分上限，挡一下明显离谱的数字（也避免余额溢出）
 const MAX_POINTS = 1000000
 const LEDGER_LIMIT = 100
@@ -161,11 +173,21 @@ const PASSWORD_MAX = 128
 // 一是挡批量注册，二是挡"拿注册接口反复试探某个密码有没有人用过"。
 // 定得松一点：公司或学校共用出口 IP，同一条网线上可能有好几个人在注册。
 const REGISTER_IP_HOURLY_LIMIT = 30
-// 同一个用户名连续输错几次密码就暂时锁住（挡在线爆破）
-// 数满 5 次之后，从第 5 次失败那一刻起完整锁 15 分钟
-const LOGIN_MAX_FAILS = 5
-const LOGIN_FAIL_WINDOW = 15 * 60 * 1000
-const LOGIN_LOCK_TIME = 15 * 60 * 1000
+
+// 登录失败怎么处理（这里刻意「只拖慢、不封号」）：
+// 旧逻辑是「同一个用户名连错 10 次，锁这个账号 15 分钟」，锁的是账号本身 ——
+// 任何人拿脚本对着别人的用户名狂输错密码，就能把那个号锁死；换个用户名接着打，
+// 全服的人都会被自己的号挡在门外，而且他不停手就永远解不开。
+// 现在拆成两条互不牵连的限制：
+//   1. 某个用户名连续失败 → 下一次尝试多等一会儿（150ms 起，最多 1.5 秒）。
+//      只是拖慢脚本，密码对的请求最终照样放行，不存在「锁死」这个状态。
+//   2. 某个来源 IP 一分钟内失败太多次 → 只让这个 IP 的「失败请求」歇一分钟。
+//      账号本身不受影响，别的 IP 也不受影响，受害者用正确密码随时能进。
+const LOGIN_SLOWDOWN_WINDOW = 15 * 60 * 1000
+const LOGIN_SLOWDOWN_STEP = 150
+const LOGIN_SLOWDOWN_MAX = 1500
+const LOGIN_IP_FAIL_MAX = 60
+const LOGIN_IP_FAIL_WINDOW = 60 * 1000
 
 // 存档放在同目录的 data.db，跟代码分开，删代码不会顺手删掉账号。
 // ACCOUNT_DB_FILE 只给测试用，指向临时库，避免污染真实账号数据。
@@ -280,8 +302,7 @@ function getBalance(username)
 
 // 管理员保底积分：管理员余额低于 ADMIN_POINTS_FLOOR 时自动加 ADMIN_POINTS_TOPUP，
 // 加完照样记一笔流水（from 记为 system），方便事后对账。
-// 只在登录 / 注册时检查一次：转分把自己转穷了就是真的穷，重新登录才会补，
-// 否则管理员等于无限分（发分刚回来就被补满，排行榜永远满血）。
+// 每次带 token 的请求都会顺手检查一次，所以把分转光之后下次刷新就会自动补上。
 function grantAdminPointFloor(username, role)
 {
     if(!db || role !== 'admin')
@@ -592,11 +613,18 @@ function registerCountFromIp(ip, now)
 
 function allowRegisterFromIp(ip)
 {
+    // 认不出来源 IP（反代没传头）就不按 IP 限，否则会把所有人算成同一个 IP
+    if(!ip)
+        return true
+
     return registerCountFromIp(ip, Date.now()) < REGISTER_IP_HOURLY_LIMIT
 }
 
 function recordRegisterFromIp(ip)
 {
+    if(!ip)
+        return
+
     const now = Date.now()
     const list = (registerIpLog.get(ip) || []).filter((time) => now - time < 60 * 60 * 1000)
 
@@ -604,44 +632,79 @@ function recordRegisterFromIp(ip)
     registerIpLog.set(ip, list)
 }
 
-// 同一个用户名连续输错密码就暂时锁住，挡在线爆破。存在内存里，重启就清空。
+// 登录限流状态，都只在内存里，重启就清空（也让之前被打出来的封锁立刻失效）：
+//   loginFails   —— 用户名 -> 最近失败的时间点，只用来算「这次要多等多久」，不构成封禁
+//   loginIpFails —— 来源 IP -> 最近失败的时间点，只用来挡同一台机器的高频爆破
 const loginFails = new Map()
+const loginIpFails = new Map()
 
-function isLoginLocked(key)
+function pruneTimes(list, now, window)
 {
-    const record = loginFails.get(key)
-
-    if(!record || !record.lockUntil)
-        return false
-
-    if(Date.now() >= record.lockUntil)
-    {
-        loginFails.delete(key)
-        return false
-    }
-
-    return true
+    return (list || []).filter((time) => now - time < window)
 }
 
-function recordLoginFail(key)
+// 取真实客户端 IP。只有连接来自本机（nginx 转发）时才信任代理头，
+// 否则客户端自己伪造 X-Real-IP 就能绕过所有限流。
+// 取不到就返回空串：调用方据此跳过 IP 维度的限制，绝不能退化成「所有人算一个 IP」——
+// 那样一台机器打爆配额，就把全服又挡在门外了。
+function getClientIp(request)
+{
+    const socketIp = request.socket.remoteAddress || ''
+    const isLocal = socketIp === '127.0.0.1' || socketIp === '::1' || socketIp === '::ffff:127.0.0.1'
+
+    if(!isLocal)
+        return socketIp
+
+    const real = String(request.headers['x-real-ip'] || '').trim()
+
+    if(real)
+        return real
+
+    const forwarded = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim()
+
+    return forwarded
+}
+
+// 这个用户名最近失败了几次（只决定本次登录要等多久）
+function loginFailDelay(key)
 {
     const now = Date.now()
-    let record = loginFails.get(key)
+    const list = pruneTimes(loginFails.get(key), now, LOGIN_SLOWDOWN_WINDOW)
 
-    // 距离第一次失败已经超过窗口，计数从头开始
-    if(!record || now >= record.expiresAt)
-        record = { count: 0, expiresAt: now + LOGIN_FAIL_WINDOW, lockUntil: 0 }
+    if(list.length)
+        loginFails.set(key, list)
+    else
+        loginFails.delete(key)
 
-    record.count++
+    return Math.min(list.length * LOGIN_SLOWDOWN_STEP, LOGIN_SLOWDOWN_MAX)
+}
 
-    // 数满 LOGIN_MAX_FAILS 次：从这一次开始锁满 LOGIN_LOCK_TIME
-    if(record.count >= LOGIN_MAX_FAILS)
-    {
-        record.lockUntil = now + LOGIN_LOCK_TIME
-        record.expiresAt = record.lockUntil
-    }
+function recordLoginFail(key, ip)
+{
+    const now = Date.now()
 
-    loginFails.set(key, record)
+    loginFails.set(key, [ ...pruneTimes(loginFails.get(key), now, LOGIN_SLOWDOWN_WINDOW), now ])
+
+    if(ip)
+        loginIpFails.set(ip, [ ...pruneTimes(loginIpFails.get(ip), now, LOGIN_IP_FAIL_WINDOW), now ])
+}
+
+// 这个 IP 是不是正在高频试错。注意：只在「密码已经错了」之后才拿它做判断，
+// 所以拿着正确密码的人永远不会被它挡住。
+function isLoginIpFlooding(ip)
+{
+    if(!ip)
+        return false
+
+    const now = Date.now()
+    const list = pruneTimes(loginIpFails.get(ip), now, LOGIN_IP_FAIL_WINDOW)
+
+    if(list.length)
+        loginIpFails.set(ip, list)
+    else
+        loginIpFails.delete(ip)
+
+    return list.length >= LOGIN_IP_FAIL_MAX
 }
 
 function createSession(username)
@@ -680,7 +743,10 @@ function getAccountByToken(token)
 
     const role = syncRole(row.username, row.role)
 
-    return { username: row.username, nickname: row.nickname, role }
+    // 管理员余额低于保底线就自动补分（普通玩家什么都不做）
+    grantAdminPointFloor(row.username, role)
+
+    return getAccountView({ username: row.username, nickname: row.nickname, role })
 }
 
 function getAccountFromRequest(request)
@@ -713,7 +779,9 @@ async function apiRegister(request, response)
     if(!db)
         return sendJson(response, 503, { error: 'server' })
 
-    const ip = request.socket.remoteAddress || 'unknown'
+    // 走 nginx 时 socket 全是 127.0.0.1，必须取真实客户端 IP，
+    // 否则所有人共用一个注册配额（30 次/小时等于全服共享）
+    const ip = getClientIp(request)
 
     if(!allowRegisterFromIp(ip))
         return sendJson(response, 429, { error: 'ip' })
@@ -777,7 +845,7 @@ async function apiRegister(request, response)
     sendJson(response, 200, {
         ok: true,
         token,
-        user: { username: key, nickname: username, role },
+        user: getAccountView({ username: key, nickname: username, role }),
         progress: null
     })
 }
@@ -798,9 +866,13 @@ async function apiLogin(request, response)
         return sendJson(response, 400, { error: 'password' })
 
     const key = usernameKey(username)
+    const clientIp = getClientIp(request)
 
-    if(isLoginLocked(key))
-        return sendJson(response, 429, { error: 'locked' })
+    // 只拖慢，不封锁：失败过几次就多等几百毫秒，密码正确照样能进
+    const failDelay = loginFailDelay(key)
+
+    if(failDelay > 0)
+        await new Promise((resolve) => setTimeout(resolve, failDelay))
 
     const user = db.prepare('SELECT username, display, password_hash, salt, role FROM users WHERE username = ?').get(key)
 
@@ -811,10 +883,17 @@ async function apiLogin(request, response)
 
     if(!sameHash(passwordHash, user.password_hash))
     {
-        recordLoginFail(key)
+        recordLoginFail(key, clientIp)
+
+        // 同一个 IP 一分钟内错太多次：只让这个 IP 的失败请求歇一分钟。
+        // 判断放在密码校验之后，所以正确密码永远不会走到这里。
+        if(isLoginIpFlooding(clientIp))
+            return sendJson(response, 429, { error: 'ip' })
+
         return sendJson(response, 401, { error: 'wrongPassword' })
     }
 
+    // 登录成功就清掉这个用户的失败记录
     loginFails.delete(key)
 
     const token = createSession(key)
@@ -830,7 +909,7 @@ async function apiLogin(request, response)
     sendJson(response, 200, {
         ok: true,
         token,
-        user: { username: key, nickname: user.display, role },
+        user: getAccountView({ username: key, nickname: user.display, role }),
         progress: readProgress(key)
     })
 }
@@ -1566,9 +1645,13 @@ setInterval(() =>
 
         db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now)
 
-        for(const [ key, record ] of loginFails)
-            if(now > record.until)
+        for(const [ key, list ] of loginFails)
+            if(!pruneTimes(list, now, LOGIN_SLOWDOWN_WINDOW).length)
                 loginFails.delete(key)
+
+        for(const [ ip, list ] of loginIpFails)
+            if(!pruneTimes(list, now, LOGIN_IP_FAIL_WINDOW).length)
+                loginIpFails.delete(ip)
 
         for(const [ ip, list ] of registerIpLog)
         {
