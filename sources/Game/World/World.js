@@ -59,7 +59,12 @@ export class World
         }
         else if(step === 1)
         {
-            this.visualVehicle = new VisualVehicle(this.game.resources.vehicle.scene)
+            // 车辆模型改为进入后渐进加载，先用占位对象避免依赖报错
+            this.visualVehicle = {
+                __progressiveStub: true,
+                screenPosition: new THREE.Vector3(0, - 999, 0),
+                destroy() {},
+            }
             this.floor = new Floor()
             this.waterSurface = new WaterSurface()
             this.grass = new Grass()
@@ -83,7 +88,13 @@ export class World
             this.poleLights = new PoleLights()
             this.lanterns = new Lanterns()
             this.scenery = new Scenery()
-            this.areas = new Areas()
+            // 场景区域模型改为进入后渐进加载，先保留空对象
+            this.areas = {}
+            this.areasLoaded = false
+            this.areasBuilding = false
+            // 蜘蛛侠 / 狗 / 玩家角色模型改为进入后渐进加载，先留空
+            this.spiderman = null
+            this.dog = null
             this.pandoraFence = new PandoraFence()
             this.territory = new Territory()
             this.agent = new Agent()
@@ -99,6 +110,89 @@ export class World
         {
             this.whispers = new Whispers()
         }
+    }
+
+    /**
+     * 进入后渐进加载车辆与场景模型，避免首屏等待这两份资源。
+     * 加载完成后替换占位车辆，并按帧分批构建区域对象。
+     */
+    loadDeferredResources(attempt = 0)
+    {
+        if(this.deferredLoaded || this.deferredLoading)
+            return
+
+        this.deferredLoading = true
+
+        const compressed = !!import.meta.env.VITE_COMPRESSED
+        const suffix = compressed ? '-compressed' : ''
+        const cb = '?cb=1'
+
+        this.game.resourcesLoader.load([
+            // 角色模型最大，排在最前面先下载，下车时基本已就绪
+            // 地球用人类，月球用宇航员，两套模型骨架与动作一致
+            [ 'characterModel', `character/man-rigged.glb${cb}`, 'gltf' ],
+            [ 'characterModelMoon', `character/moon-man-rigged.glb${cb}`, 'gltf' ],
+            [ 'vehicle', `vehicle/revuelto${suffix}.glb${cb}`, 'gltf' ],
+            [ 'areasModel', `areas/areas${suffix}.glb${cb}`, 'gltf' ],
+            [ 'spidermanModel', `spiderman/spiderman${suffix}.glb${cb}`, 'gltf' ],
+            [ 'dogModel', `dog/dog${suffix}.glb${cb}`, 'gltf' ],
+        ]).then((resources) =>
+        {
+            this.game.resources = { ...resources, ...this.game.resources }
+
+            // 玩家角色：模型到位后填进 Character 的占位容器
+            if(resources.characterModel && this.game.character)
+                this.game.character.setModel(resources.characterModel)
+
+            if(resources.characterModelMoon && this.game.character)
+                this.game.character.setModel(resources.characterModelMoon)
+
+            // 纯装饰模型：资源到位再建，失败就不出现，不影响玩法
+            if(resources.spidermanModel && !this.spiderman)
+                this.spiderman = new Spiderman()
+
+            if(resources.dogModel && !this.dog)
+                this.dog = new Dog()
+
+            if(this.visualVehicle && this.visualVehicle.__progressiveStub)
+                this.visualVehicle = new VisualVehicle(resources.vehicle.scene)
+
+            if(!this.areasLoaded && !this.areasBuilding)
+            {
+                this.areas = new Areas()
+                this.areasBuilding = true
+
+                // 每帧用约 8ms 预算分批构建区域，避免 13 个区域一次性同步构建卡住主线程
+                const buildAreas = () =>
+                {
+                    const start = performance.now()
+                    let hasMore = true
+
+                    while(hasMore && performance.now() - start < 8)
+                        hasMore = this.areas.buildNext()
+
+                    if(hasMore)
+                        requestAnimationFrame(buildAreas)
+                    else
+                    {
+                        this.areasBuilding = false
+                        this.areasLoaded = true
+                    }
+                }
+
+                requestAnimationFrame(buildAreas)
+            }
+
+            this.deferredLoading = false
+            this.deferredLoaded = true
+        }).catch((error) =>
+        {
+            this.deferredLoading = false
+            console.warn(`[folio] 渐进资源加载失败：${error}`)
+
+            if(attempt < 2)
+                setTimeout(() => this.loadDeferredResources(attempt + 1), 3000)
+        })
     }
 
     /**

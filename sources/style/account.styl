@@ -71,6 +71,7 @@ $field-height = 46px
         left 0
         width 100%
         height 100%
+        // 以 / 开头指向站点根：CSS 会被打包进 /assets/，相对路径会错误地解析成 /assets/overlay/...
         background url('/overlay/overlayPattern.png') repeat
         background-size 256px 256px
         opacity 0.06
@@ -502,6 +503,13 @@ body.hide-nametags .nametags
 
         .nametag-avatar
             background $account-accent
+
+    // 联机里别人的车：换成青色，一眼区分「这是我」还是「这是别人」
+    &.is-remote
+        border-color alpha(#6fe3ff, 0.5)
+
+        .nametag-avatar
+            background #6fe3ff
 
     .nametag-level
         margin-left 6px

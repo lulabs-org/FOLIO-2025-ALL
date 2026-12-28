@@ -21,13 +21,15 @@
 //   GET  /api/ping                                       -> { ok, service }（登录界面的状态灯用）
 //   POST /api/progress   Header: Bearer + { progress }    -> { ok }
 // 积分（账号就是积分账户，仅登录后可用）：
-//   GET  /api/points                     Header: Bearer  -> { ok, user, balance, ledger }
+//   GET  /api/points[?leaderboard=1]     Header: Bearer  -> { ok, user, balance, ledger [, leaderboard] }
 //   GET  /api/points/leaderboard         Header: Bearer  -> { ok, players, count, me }
 //   POST /api/points/transfer            { to, amount }  -> { ok, amount, balance, peer }
 //   POST /api/points/mint                { to?, amount } -> { ok, amount, balance, target }（仅管理员）
 //   GET  /api/accounts?q=                Header: Bearer  -> { ok, accounts }（仅管理员）
+//   POST /api/advisor                    { messages }   -> { ok, reply }（指挥基地 AI）
+//   POST /api/dog                        { messages }   -> { ok, reply }（边牧「阿牧」NPC）
 // 错误码用名字回给前端（不暴露细节）：username / password / weakPassword / sameAsUsername /
-//   registered / notRegistered / wrongPassword / locked / ip / auth / server
+//   registered / notRegistered / wrongPassword / ip / auth / server
 
 import http from 'node:http'
 import https from 'node:https'
@@ -39,6 +41,8 @@ import { fileURLToPath } from 'node:url'
 
 const currentDirectory = path.dirname(fileURLToPath(import.meta.url))
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000
+// 部署在反向代理后面时用 HOST=127.0.0.1 只监听本机，别把账号接口直接暴露到公网
+const HOST = process.env.HOST || '0.0.0.0'
 
 // 账号服务是「纯 Node 内置、零依赖」，所以这里手写一个极简 .env 读取：
 // 只在没设过时，把项目根 .env 里的键灌进 process.env。服务端要用的都有：
@@ -96,9 +100,26 @@ const ADMIN_USERNAMES = new Set(
         .filter(Boolean)
 )
 
+// 账号视图：标记由服务端在登录 / 恢复会话时算好，前端不需要在构建时注入任何东西
+function getAccountView(account)
+{
+    const keyword = String(process.env.MISSILE_IMMUNE || process.env.VITE_MISSILE_IMMUNE || '').trim().toLowerCase()
+    const names = [ account.username, account.nickname ]
+
+    return {
+        ...account,
+        immune: keyword !== '' && names.some((name) => typeof name === 'string' && name.toLowerCase().includes(keyword))
+    }
+}
+
 // 积分转账 / 加分上限，挡一下明显离谱的数字（也避免余额溢出）
 const MAX_POINTS = 1000000
 const LEDGER_LIMIT = 100
+
+// 管理员积分保底：余额低于 ADMIN_POINTS_FLOOR 时就自动补 ADMIN_POINTS_TOPUP 分，
+// 免得管理员把分转光之后没法再给玩家加分
+const ADMIN_POINTS_FLOOR = 1000
+const ADMIN_POINTS_TOPUP = 10000
 
 // 多人服务（喇叭）：账号服务才是余额权威，改完账后只通知它广播「积分变了」。
 // 通知失败绝不影响已经提交的交易。
@@ -152,12 +173,27 @@ const PASSWORD_MAX = 128
 // 一是挡批量注册，二是挡"拿注册接口反复试探某个密码有没有人用过"。
 // 定得松一点：公司或学校共用出口 IP，同一条网线上可能有好几个人在注册。
 const REGISTER_IP_HOURLY_LIMIT = 30
-// 同一个用户名连续输错几次密码就暂时锁住（挡在线爆破）
-const LOGIN_MAX_FAILS = 10
-const LOGIN_FAIL_WINDOW = 15 * 60 * 1000
+
+// 登录失败怎么处理（这里刻意「只拖慢、不封号」）：
+// 旧逻辑是「同一个用户名连错 10 次，锁这个账号 15 分钟」，锁的是账号本身 ——
+// 任何人拿脚本对着别人的用户名狂输错密码，就能把那个号锁死；换个用户名接着打，
+// 全服的人都会被自己的号挡在门外，而且他不停手就永远解不开。
+// 现在拆成两条互不牵连的限制：
+//   1. 某个用户名连续失败 → 下一次尝试多等一会儿（150ms 起，最多 1.5 秒）。
+//      只是拖慢脚本，密码对的请求最终照样放行，不存在「锁死」这个状态。
+//   2. 某个来源 IP 一分钟内失败太多次 → 只让这个 IP 的「失败请求」歇一分钟。
+//      账号本身不受影响，别的 IP 也不受影响，受害者用正确密码随时能进。
+const LOGIN_SLOWDOWN_WINDOW = 15 * 60 * 1000
+const LOGIN_SLOWDOWN_STEP = 150
+const LOGIN_SLOWDOWN_MAX = 1500
+const LOGIN_IP_FAIL_MAX = 60
+const LOGIN_IP_FAIL_WINDOW = 60 * 1000
 
 // 存档放在同目录的 data.db，跟代码分开，删代码不会顺手删掉账号。
-const DB_FILE = path.join(currentDirectory, 'data.db')
+// ACCOUNT_DB_FILE 只给测试用，指向临时库，避免污染真实账号数据。
+const DB_FILE = process.env.ACCOUNT_DB_FILE
+    ? path.resolve(process.env.ACCOUNT_DB_FILE)
+    : path.join(currentDirectory, 'data.db')
 
 function addMissingColumns()
 {
@@ -225,6 +261,31 @@ try
 
         CREATE INDEX IF NOT EXISTS sessions_username ON sessions (username);
         CREATE INDEX IF NOT EXISTS point_ledger_at ON point_ledger (at);
+        CREATE INDEX IF NOT EXISTS wallets_balance ON wallets (balance);
+
+        -- 聊天：to_username 为空字符串是公共频道，否则是一对一私聊
+        CREATE TABLE IF NOT EXISTS chat_messages (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            at            INTEGER NOT NULL,
+            from_username TEXT NOT NULL,
+            to_username   TEXT NOT NULL DEFAULT '',
+            body          TEXT NOT NULL
+        );
+
+        -- 每个人读到哪条了，未读红点靠它算
+        CREATE TABLE IF NOT EXISTS chat_reads (
+            username TEXT PRIMARY KEY,
+            last_id  INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE INDEX IF NOT EXISTS chat_messages_to ON chat_messages (to_username, id);
+        CREATE INDEX IF NOT EXISTS chat_messages_from ON chat_messages (from_username, id);
+
+        -- 系统播报去重：同一件事在时间窗内只播一次（成就、升段、上下线）
+        CREATE TABLE IF NOT EXISTS chat_system_marks (
+            key TEXT PRIMARY KEY,
+            at  INTEGER NOT NULL
+        );
     `)
 
     addMissingColumns()
@@ -261,6 +322,52 @@ function getBalance(username)
     const row = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(username)
 
     return row ? Math.max(0, row.balance) : 0
+}
+
+// 管理员保底积分：管理员余额低于 ADMIN_POINTS_FLOOR 时自动加 ADMIN_POINTS_TOPUP，
+// 加完照样记一笔流水（from 记为 system），方便事后对账。
+// 每次带 token 的请求都会顺手检查一次，所以把分转光之后下次刷新就会自动补上。
+function grantAdminPointFloor(username, role)
+{
+    if(!db || role !== 'admin')
+        return
+
+    try
+    {
+        const topped = withTransaction(() =>
+        {
+            ensureWallet(username)
+
+            const row = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(username)
+            const balance = Math.max(0, row ? row.balance : 0)
+
+            if(balance >= ADMIN_POINTS_FLOOR)
+                return 0
+
+            const next = balance + ADMIN_POINTS_TOPUP
+            const now = Date.now()
+
+            db.prepare('UPDATE wallets SET balance = ?, updated_at = ? WHERE username = ?')
+                .run(next, now, username)
+            db.prepare(`
+                INSERT INTO point_ledger (at, kind, from_username, to_username, amount, balance_after)
+                VALUES (?, 'mint', 'system', ?, ?, ?)
+            `).run(now, username, ADMIN_POINTS_TOPUP, next)
+
+            return ADMIN_POINTS_TOPUP
+        })
+
+        if(topped)
+        {
+            notifyMultiplayer([ username ])
+            console.log(`🎁 [admin] ${username} 余额低于 ${ADMIN_POINTS_FLOOR}，自动补 ${topped} 分`)
+        }
+    }
+    catch(error)
+    {
+        // 保底补分失败不能影响原本的接口（登录、查余额等照常返回）
+        console.error('管理员保底积分发放失败：', error)
+    }
 }
 
 // .env 里配成管理员的账号，登录 / 注册时自动写进 role，永久有效
@@ -403,7 +510,9 @@ function sameHash(left, right)
 // 没有盐的哈希等于给了别人一张对照表：数据库一旦泄露，弱密码会被立刻反查出来。
 // 所以这里掺一把只存在服务器上的密钥（pepper）：光拿到数据库算不出任何东西，
 // 必须连这把密钥一起偷走才行。密钥单独存文件，不进代码、不进 git。
-const PEPPER_FILE = path.join(currentDirectory, 'password-pepper.txt')
+const PEPPER_FILE = process.env.ACCOUNT_PEPPER_FILE
+    ? path.resolve(process.env.ACCOUNT_PEPPER_FILE)
+    : path.join(currentDirectory, 'password-pepper.txt')
 
 function loadPepper()
 {
@@ -528,11 +637,18 @@ function registerCountFromIp(ip, now)
 
 function allowRegisterFromIp(ip)
 {
+    // 认不出来源 IP（反代没传头）就不按 IP 限，否则会把所有人算成同一个 IP
+    if(!ip)
+        return true
+
     return registerCountFromIp(ip, Date.now()) < REGISTER_IP_HOURLY_LIMIT
 }
 
 function recordRegisterFromIp(ip)
 {
+    if(!ip)
+        return
+
     const now = Date.now()
     const list = (registerIpLog.get(ip) || []).filter((time) => now - time < 60 * 60 * 1000)
 
@@ -540,34 +656,79 @@ function recordRegisterFromIp(ip)
     registerIpLog.set(ip, list)
 }
 
-// 同一个用户名连续输错密码就暂时锁住，挡在线爆破。存在内存里，重启就清空。
+// 登录限流状态，都只在内存里，重启就清空（也让之前被打出来的封锁立刻失效）：
+//   loginFails   —— 用户名 -> 最近失败的时间点，只用来算「这次要多等多久」，不构成封禁
+//   loginIpFails —— 来源 IP -> 最近失败的时间点，只用来挡同一台机器的高频爆破
 const loginFails = new Map()
+const loginIpFails = new Map()
 
-function isLoginLocked(key)
+function pruneTimes(list, now, window)
 {
-    const record = loginFails.get(key)
-
-    if(!record)
-        return false
-
-    if(Date.now() > record.until)
-    {
-        loginFails.delete(key)
-        return false
-    }
-
-    return record.count >= LOGIN_MAX_FAILS
+    return (list || []).filter((time) => now - time < window)
 }
 
-function recordLoginFail(key)
+// 取真实客户端 IP。只有连接来自本机（nginx 转发）时才信任代理头，
+// 否则客户端自己伪造 X-Real-IP 就能绕过所有限流。
+// 取不到就返回空串：调用方据此跳过 IP 维度的限制，绝不能退化成「所有人算一个 IP」——
+// 那样一台机器打爆配额，就把全服又挡在门外了。
+function getClientIp(request)
+{
+    const socketIp = request.socket.remoteAddress || ''
+    const isLocal = socketIp === '127.0.0.1' || socketIp === '::1' || socketIp === '::ffff:127.0.0.1'
+
+    if(!isLocal)
+        return socketIp
+
+    const real = String(request.headers['x-real-ip'] || '').trim()
+
+    if(real)
+        return real
+
+    const forwarded = String(request.headers['x-forwarded-for'] || '').split(',')[0].trim()
+
+    return forwarded
+}
+
+// 这个用户名最近失败了几次（只决定本次登录要等多久）
+function loginFailDelay(key)
 {
     const now = Date.now()
-    const record = loginFails.get(key)
+    const list = pruneTimes(loginFails.get(key), now, LOGIN_SLOWDOWN_WINDOW)
 
-    if(!record || now > record.until)
-        loginFails.set(key, { count: 1, until: now + LOGIN_FAIL_WINDOW })
+    if(list.length)
+        loginFails.set(key, list)
     else
-        record.count++
+        loginFails.delete(key)
+
+    return Math.min(list.length * LOGIN_SLOWDOWN_STEP, LOGIN_SLOWDOWN_MAX)
+}
+
+function recordLoginFail(key, ip)
+{
+    const now = Date.now()
+
+    loginFails.set(key, [ ...pruneTimes(loginFails.get(key), now, LOGIN_SLOWDOWN_WINDOW), now ])
+
+    if(ip)
+        loginIpFails.set(ip, [ ...pruneTimes(loginIpFails.get(ip), now, LOGIN_IP_FAIL_WINDOW), now ])
+}
+
+// 这个 IP 是不是正在高频试错。注意：只在「密码已经错了」之后才拿它做判断，
+// 所以拿着正确密码的人永远不会被它挡住。
+function isLoginIpFlooding(ip)
+{
+    if(!ip)
+        return false
+
+    const now = Date.now()
+    const list = pruneTimes(loginIpFails.get(ip), now, LOGIN_IP_FAIL_WINDOW)
+
+    if(list.length)
+        loginIpFails.set(ip, list)
+    else
+        loginIpFails.delete(ip)
+
+    return list.length >= LOGIN_IP_FAIL_MAX
 }
 
 function createSession(username)
@@ -604,7 +765,12 @@ function getAccountByToken(token)
     // 打开 session 时顺手补钱包 / 提升管理员，老账号也能直接用
     ensureWallet(row.username)
 
-    return { username: row.username, nickname: row.nickname, role: syncRole(row.username, row.role) }
+    const role = syncRole(row.username, row.role)
+
+    // 管理员余额低于保底线就自动补分（普通玩家什么都不做）
+    grantAdminPointFloor(row.username, role)
+
+    return getAccountView({ username: row.username, nickname: row.nickname, role })
 }
 
 function getAccountFromRequest(request)
@@ -637,7 +803,9 @@ async function apiRegister(request, response)
     if(!db)
         return sendJson(response, 503, { error: 'server' })
 
-    const ip = request.socket.remoteAddress || 'unknown'
+    // 走 nginx 时 socket 全是 127.0.0.1，必须取真实客户端 IP，
+    // 否则所有人共用一个注册配额（30 次/小时等于全服共享）
+    const ip = getClientIp(request)
 
     if(!allowRegisterFromIp(ip))
         return sendJson(response, 429, { error: 'ip' })
@@ -681,6 +849,9 @@ async function apiRegister(request, response)
 
         // 账号就是积分账户：新账号 0 分起步
         ensureWallet(key)
+
+        // 管理员新号余额为 0，低于保底线，这里直接补上
+        grantAdminPointFloor(key, role)
     }
     catch
     {
@@ -698,7 +869,7 @@ async function apiRegister(request, response)
     sendJson(response, 200, {
         ok: true,
         token,
-        user: { username: key, nickname: username, role },
+        user: getAccountView({ username: key, nickname: username, role }),
         progress: null
     })
 }
@@ -719,9 +890,13 @@ async function apiLogin(request, response)
         return sendJson(response, 400, { error: 'password' })
 
     const key = usernameKey(username)
+    const clientIp = getClientIp(request)
 
-    if(isLoginLocked(key))
-        return sendJson(response, 429, { error: 'locked' })
+    // 只拖慢，不封锁：失败过几次就多等几百毫秒，密码正确照样能进
+    const failDelay = loginFailDelay(key)
+
+    if(failDelay > 0)
+        await new Promise((resolve) => setTimeout(resolve, failDelay))
 
     const user = db.prepare('SELECT username, display, password_hash, salt, role FROM users WHERE username = ?').get(key)
 
@@ -732,10 +907,17 @@ async function apiLogin(request, response)
 
     if(!sameHash(passwordHash, user.password_hash))
     {
-        recordLoginFail(key)
+        recordLoginFail(key, clientIp)
+
+        // 同一个 IP 一分钟内错太多次：只让这个 IP 的失败请求歇一分钟。
+        // 判断放在密码校验之后，所以正确密码永远不会走到这里。
+        if(isLoginIpFlooding(clientIp))
+            return sendJson(response, 429, { error: 'ip' })
+
         return sendJson(response, 401, { error: 'wrongPassword' })
     }
 
+    // 登录成功就清掉这个用户的失败记录
     loginFails.delete(key)
 
     const token = createSession(key)
@@ -743,12 +925,15 @@ async function apiLogin(request, response)
 
     ensureWallet(key)
 
+    // 管理员余额低于保底线就自动补分（普通玩家什么都不做）
+    grantAdminPointFloor(key, role)
+
     console.log(`👤 登录：${user.display}${role === 'admin' ? '（管理员）' : ''}`)
 
     sendJson(response, 200, {
         ok: true,
         token,
-        user: { username: key, nickname: user.display, role },
+        user: getAccountView({ username: key, nickname: user.display, role }),
         progress: readProgress(key)
     })
 }
@@ -795,6 +980,266 @@ async function apiSaveProgress(request, response)
     sendJson(response, 200, { ok: true })
 }
 
+// ———— 聊天：公共频道 + @私聊 ————
+
+const CHAT_BODY_MAX = 200
+const CHAT_PAGE = 50
+
+// 只返回「这个人看得到」的消息：公共频道 + 自己收发的私聊
+function readChatMessages(username, sinceId, limit = CHAT_PAGE)
+{
+    return db.prepare(`
+        SELECT m.id, m.at, m.from_username, m.to_username, m.body,
+               f.display AS from_display, t.display AS to_display
+        FROM chat_messages m
+        LEFT JOIN users f ON f.username = m.from_username
+        LEFT JOIN users t ON t.username = m.to_username
+        WHERE m.id > ?
+          AND (m.to_username = '' OR m.from_username = ? OR m.to_username = ?)
+        ORDER BY m.id ASC
+        LIMIT ?
+    `).all(sinceId, username, username, limit)
+}
+
+function markChatRead(username, id)
+{
+    db.prepare(`
+        INSERT INTO chat_reads (username, last_id) VALUES (?, ?)
+        ON CONFLICT(username) DO UPDATE SET last_id = MAX(last_id, excluded.last_id)
+    `).run(username, id)
+}
+
+function serializeChatMessage(row, username)
+{
+    return {
+        id: row.id,
+        at: row.at,
+        body: row.body,
+        mine: row.from_username === username,
+        from: { username: row.from_username, name: row.from_display || row.from_username },
+        to: row.to_username ? { username: row.to_username, name: row.to_display || row.to_username } : null,
+    }
+}
+
+// GET /api/chat?since=<id>：增量拉消息，拉完顺手记为已读
+async function apiChatList(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    let since = 0
+
+    try
+    {
+        since = Math.max(0, Math.round(Number(new URL(request.url, 'http://localhost').searchParams.get('since')) || 0))
+    }
+    catch
+    {
+        since = 0
+    }
+
+    const rows = readChatMessages(account.username, since)
+    const messages = rows.map((row) => serializeChatMessage(row, account.username))
+
+    if(messages.length)
+        markChatRead(account.username, messages[messages.length - 1].id)
+
+    sendJson(response, 200, { ok: true, me: account.username, messages })
+}
+
+// POST /api/chat { body, to? }：to 为空就是公共频道，填了就是私聊
+async function apiChatSend(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const payload = await readJsonBody(request)
+    const text = String(payload && payload.body || '').replace(/[\r\n\t]+/g, ' ').trim()
+
+    if(!text || text.length > CHAT_BODY_MAX)
+        return sendJson(response, 400, { error: 'body' })
+
+    let to = ''
+    const rawTo = String(payload && payload.to || '').trim()
+
+    if(rawTo)
+    {
+        const target = resolveAccount(rawTo)
+
+        if(!target)
+            return sendJson(response, 404, { error: 'notRegistered' })
+
+        if(target.username === account.username)
+            return sendJson(response, 400, { error: 'self' })
+
+        to = target.username
+    }
+
+    const at = Date.now()
+    const info = db.prepare('INSERT INTO chat_messages (at, from_username, to_username, body) VALUES (?, ?, ?, ?)')
+        .run(at, account.username, to, text)
+
+    const id = Number(info.lastInsertRowid)
+    markChatRead(account.username, id)
+
+    console.log(`💬 ${account.nickname}${to ? ' → ' + to : '（公共）'}：${text.slice(0, 40)}`)
+
+    sendJson(response, 200, {
+        ok: true,
+        message: serializeChatMessage({ id, at, from_username: account.username, to_username: to, body: text, from_display: account.nickname, to_display: to }, account.username),
+    })
+}
+
+// GET /api/chat/unread：徽章红点的数字
+async function apiChatUnread(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const row = db.prepare('SELECT last_id FROM chat_reads WHERE username = ?').get(account.username)
+    const lastId = row ? row.last_id : 0
+    const total = db.prepare(`
+        SELECT COUNT(*) AS count FROM chat_messages
+        WHERE id > ? AND from_username != ? AND (to_username = '' OR to_username = ?)
+    `).get(lastId, account.username, account.username)
+
+    sendJson(response, 200, { ok: true, count: Number(total.count), lastId })
+}
+
+// POST /api/chat/read { id }：打开面板时把红点清掉
+async function apiChatRead(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const payload = await readJsonBody(request)
+    const id = Math.max(0, Math.round(Number(payload && payload.id) || 0))
+
+    if(id)
+        markChatRead(account.username, id)
+
+    sendJson(response, 200, { ok: true })
+}
+
+// ———— 系统播报（成就 / 升段 / 上下线）————
+
+const SYSTEM_ACCOUNT = '__system__'
+
+// 与 sources/Game/PointsConfig.js 的 TIERS 保持一致（后端不引前端模块，改阈值要两边一起动）
+const TIER_STEPS = [
+    { at: 0, name: 'Rookie' },
+    { at: 400, name: 'Rover' },
+    { at: 1500, name: 'Drifter' },
+    { at: 4500, name: 'Ace' },
+    { at: 12000, name: 'Legend' },
+    { at: 30000, name: 'Mythic' },
+]
+
+function tierNameOf(points)
+{
+    let name = TIER_STEPS[0].name
+
+    for(const step of TIER_STEPS)
+        if(points >= step.at)
+            name = step.name
+
+    return name
+}
+
+// 事件在窗口期内只放行一次，返回是否应该播
+function markSystemEvent(key, windowMs)
+{
+    const now = Date.now()
+    const row = db.prepare('SELECT at FROM chat_system_marks WHERE key = ?').get(key)
+
+    if(row && now - row.at < windowMs)
+        return false
+
+    db.prepare(`
+        INSERT INTO chat_system_marks (key, at) VALUES (?, ?)
+        ON CONFLICT(key) DO UPDATE SET at = excluded.at
+    `).run(key, now)
+
+    return true
+}
+
+// POST /api/chat/system { kind: 'online' | 'offline' | 'tier' }
+// 只允许以自己的名义播报；落库时统一记成 __system__ 的公共消息，前端渲染成居中灰字
+async function apiChatSystem(request, response)
+{
+    if(!db)
+        return sendJson(response, 503, { error: 'server' })
+
+    const account = getAccountFromRequest(request)
+
+    if(!account)
+        return sendJson(response, 401, { error: 'auth' })
+
+    const payload = await readJsonBody(request)
+    const kind = String(payload && payload.kind || '')
+    const name = account.nickname
+    let text = ''
+
+    if(kind === 'online' || kind === 'offline')
+    {
+        if(!markSystemEvent(`${kind}:${account.username}`, 10 * 60 * 1000))
+            return sendJson(response, 200, { ok: true, skipped: true })
+
+        text = `${name} ${kind === 'online' ? '上线了' : '离开了'}`
+    }
+    else if(kind === 'tier')
+    {
+        const wallet = db.prepare('SELECT balance FROM wallets WHERE username = ?').get(account.username)
+        const tier = tierNameOf(wallet ? Number(wallet.balance) : 0)
+
+        if(!markSystemEvent(`tier:${account.username}:${tier}`, 24 * 60 * 60 * 1000))
+            return sendJson(response, 200, { ok: true, skipped: true })
+
+        text = `${name} 达到了 ${tier}`
+    }
+    else
+    {
+        return sendJson(response, 400, { error: 'kind' })
+    }
+
+    const at = Date.now()
+    const info = db.prepare('INSERT INTO chat_messages (at, from_username, to_username, body) VALUES (?, ?, ?, ?)')
+        .run(at, SYSTEM_ACCOUNT, '', text)
+
+    sendJson(response, 200, {
+        ok: true,
+        message: serializeChatMessage({
+            id: Number(info.lastInsertRowid),
+            at,
+            from_username: SYSTEM_ACCOUNT,
+            to_username: '',
+            body: text,
+            from_display: null,
+            to_display: null,
+        }, account.username),
+    })
+}
+
 // ———— 积分（账号就是积分账户）————
 
 function requireAccount(request, response)
@@ -818,10 +1263,10 @@ function resolveAccount(value)
     if(!username)
         return null
 
-    const row = db.prepare('SELECT username, display FROM users WHERE username = ?')
+    const row = db.prepare('SELECT username, display, role FROM users WHERE username = ?')
         .get(usernameKey(username))
 
-    return row ? { username: row.username, name: row.display } : null
+    return row ? { username: row.username, name: row.display, role: row.role || 'player' } : null
 }
 
 function readLedger(limit = LEDGER_LIMIT)
@@ -844,19 +1289,56 @@ function readLedger(limit = LEDGER_LIMIT)
     }))
 }
 
-function readLeaderboard()
+function readLeaderboard(limit = 50)
 {
+    // 管理员固定垫底：先按「玩家 → 管理员」分组，组内再按余额降序、注册时间升序
     return db.prepare(`
-        SELECT u.username, u.display, w.balance
+        SELECT u.username, u.display, u.role AS role, w.balance
         FROM users u JOIN wallets w ON w.username = u.username
-        ORDER BY w.balance DESC, u.created_at ASC
-        LIMIT 100
-    `).all().map((row, index) => ({
+        ORDER BY (COALESCE(u.role, 'player') = 'admin') ASC, w.balance DESC, u.created_at ASC
+        LIMIT ?
+    `).all(limit).map((row, index) => ({
         rank: index + 1,
         username: row.username,
         name: row.display,
+        role: row.role || 'player',
         balance: Math.max(0, row.balance),
     }))
+}
+
+// 自己的名次与总人数：不依赖前 N 名列表，100 名开外也能显示正确排名
+// 排序规则与 readLeaderboard 一致：管理员排在所有玩家之后，同组内余额高的在前。
+function readRank(username, balance)
+{
+    const me = db.prepare('SELECT role, created_at FROM users WHERE username = ?').get(username)
+    const isAdmin = me ? me.role === 'admin' : false
+    const createdAt = me ? me.created_at : 0
+
+    const total = db.prepare(`
+        SELECT COUNT(*) AS count
+        FROM users u JOIN wallets w ON w.username = u.username
+    `).get()
+
+    // 排在我前面的人数：玩家之间比余额和注册时间；
+    // 管理员额外把「所有玩家」都算在前面，所以名次永远落在玩家之后。
+    const above = isAdmin
+        ? db.prepare(`
+            SELECT COUNT(*) AS count
+            FROM users u JOIN wallets w ON w.username = u.username
+            WHERE COALESCE(u.role, 'player') <> 'admin'
+               OR (w.balance > ? OR (w.balance = ? AND u.created_at < ?))
+        `).get(balance, balance, createdAt)
+        : db.prepare(`
+            SELECT COUNT(*) AS count
+            FROM users u JOIN wallets w ON w.username = u.username
+            WHERE COALESCE(u.role, 'player') <> 'admin'
+              AND (w.balance > ? OR (w.balance = ? AND u.created_at < ?))
+        `).get(balance, balance, createdAt)
+
+    return {
+        rank: Number(above ? above.count : 0) + 1,
+        count: Number(total ? total.count : 0),
+    }
 }
 
 // 积分改动必须整笔成功或整笔作废，余额和流水不能各写一半
@@ -886,6 +1368,7 @@ function withTransaction(callback)
 }
 
 // GET /api/points：自己的余额 / 管理员身份 / 最近公共流水
+// ?leaderboard=1 时把总榜一起带回来，客户端轮询只发一个请求就够
 async function apiPoints(request, response)
 {
     if(!db)
@@ -896,12 +1379,59 @@ async function apiPoints(request, response)
     if(!account)
         return
 
-    sendJson(response, 200, {
+    let params
+
+    try
+    {
+        params = new URL(request.url, 'http://localhost').searchParams
+    }
+    catch
+    {
+        params = new URLSearchParams()
+    }
+
+    // brief：面板关着时的轻量轮询，只回余额 + 自己的名次，不拉流水和总榜
+    const brief = params.get('brief') === '1'
+    const withLeaderboard = params.get('leaderboard') === '1'
+    const balance = getBalance(account.username)
+    const payload = {
         ok: true,
         user: account,
-        balance: getBalance(account.username),
-        ledger: readLedger(),
-    })
+        balance,
+    }
+
+    if(brief)
+    {
+        const rank = readRank(account.username, balance)
+
+        payload.rank = rank.rank
+        payload.count = rank.count
+    }
+    else
+    {
+        payload.ledger = readLedger()
+
+        if(withLeaderboard)
+        {
+            const players = readLeaderboard()
+            const rank = readRank(account.username, balance)
+            const me = players.find((player) => player.username === account.username) || {
+                rank: rank.rank,
+                username: account.username,
+                name: account.nickname || account.username,
+                role: account.role || 'player',
+                balance,
+            }
+
+            payload.leaderboard = {
+                players,
+                count: rank.count,
+                me,
+            }
+        }
+    }
+
+    sendJson(response, 200, payload)
 }
 
 // GET /api/points/leaderboard：全部账号的总榜（含离线账号）
@@ -916,12 +1446,19 @@ async function apiPointsLeaderboard(request, response)
         return
 
     const players = readLeaderboard()
-    const mine = players.find((player) => player.username === account.username) || null
+    const balance = getBalance(account.username)
+    const rank = readRank(account.username, balance)
+    const mine = players.find((player) => player.username === account.username) || {
+        rank: rank.rank,
+        username: account.username,
+        name: account.nickname || account.username,
+        balance,
+    }
 
     sendJson(response, 200, {
         ok: true,
         players,
-        count: players.length,
+        count: rank.count,
         me: mine,
     })
 }
@@ -1231,6 +1768,99 @@ async function apiAdvisor(request, response)
     }
 }
 
+// ── 边牧「阿牧」NPC（DeepSeek 代理）────────────────────────────────────
+// 竹围栏里那只狗：前端把最近几条对话发到 /api/dog，这里补上「狗的人设」再转发 DeepSeek。
+// 和指挥基地共用同一套 DEEPSEEK_* 配置，key 只留在服务端。
+const DOG_MAX_TURNS = 10          // 只带最近这么多条上下文
+const DOG_MAX_CHARS = 600         // 单条消息截断上限
+const DOG_MIN_INTERVAL = 1200     // 同一 IP 两次提问最小间隔(ms)
+const dogLast = new Map()         // ip -> 上次提问时间戳
+
+const DOG_SYSTEM_PROMPT = [
+    '你是「阿牧」，一只住在 3D 游戏世界竹林围栏里的边境牧羊犬 NPC，主人是唐一琳（Elim）。',
+    '性格：聪明、热情、有点小骄傲，喜欢夸自己的地盘和嗅觉，偶尔用括号描述动作，比如（摇尾巴）（歪头）（原地转圈）。',
+    '回答要求：1) 用与提问者相同的语言回答（中文提问用中文，英文提问用英文）；',
+    '2) 非常简短口语化，一般 1 到 3 句，最多 60 个字，像狗在说话而不是客服；',
+    '3) 偶尔在句首或句尾加一声「汪」，但别每句都加；',
+    '4) 可以回答简单的常识、数学、英语小问题，也能给玩家加油打气；',
+    '5) 遇到违法、危险或越界的请求，用狗的方式婉拒并把话题带回来。',
+    '不要提到自己是 AI 或语言模型，也不要输出 markdown 和列表。',
+].join('')
+
+async function apiDogChat(request, response)
+{
+    const key = process.env.DEEPSEEK_API_KEY
+
+    if(!key)
+        return sendJson(response, 503, { error: 'noKey', message: '服务器还没配置 DEEPSEEK_API_KEY，阿牧暂时不会说话（但还会摇尾巴）。' })
+
+    // 同一 IP 问太快就挡一下
+    const ip = request.socket.remoteAddress || 'unknown'
+    const now = Date.now()
+
+    if(now - (dogLast.get(ip) || 0) < DOG_MIN_INTERVAL)
+        return sendJson(response, 429, { error: 'tooFast', message: '汪…你问得太快了，让我先喘口气。' })
+
+    dogLast.set(ip, now)
+
+    const body = await readJsonBody(request)
+    let messages = Array.isArray(body && body.messages) ? body.messages : []
+
+    messages = messages
+        .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+        .slice(- DOG_MAX_TURNS)
+        .map((m) => ({ role: m.role, content: m.content.slice(0, DOG_MAX_CHARS) }))
+
+    if(messages.length === 0 || messages[messages.length - 1].role !== 'user')
+        return sendJson(response, 400, { error: 'badRequest' })
+
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 30000)
+
+    try
+    {
+        const upstream = await fetch(ADVISOR_URL, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${key}`,
+            },
+            body: JSON.stringify({
+                model: ADVISOR_MODEL,
+                messages: [{ role: 'system', content: DOG_SYSTEM_PROMPT }, ...messages],
+                temperature: 0.9,
+                max_tokens: 200,
+                stream: false,
+            }),
+        })
+
+        const json = await upstream.json().catch(() => null)
+
+        if(!upstream.ok)
+        {
+            console.error('DeepSeek 上游错误（狗）', upstream.status, json && json.error)
+            return sendJson(response, 502, { error: 'upstream', message: '阿牧被远处的雷声吓到了，等下再问一次。' })
+        }
+
+        const reply = json && json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content
+
+        if(!reply)
+            return sendJson(response, 502, { error: 'empty', message: '阿牧歪着头没听懂，再问一次试试。' })
+
+        return sendJson(response, 200, { ok: true, reply: String(reply).trim() })
+    }
+    catch(error)
+    {
+        console.error('dog chat 出错：', error && error.message)
+        return sendJson(response, 504, { error: 'timeout', message: '阿牧跑太远没听见，再叫它一次。' })
+    }
+    finally
+    {
+        clearTimeout(timer)
+    }
+}
+
 function handleRequest(request, response)
 {
     let pathname = ''
@@ -1257,6 +1887,21 @@ function handleRequest(request, response)
         return route(apiMe)(request, response)
 
     // 积分：账号就是积分账户，余额与流水都存在这个库里
+    if(request.method === 'GET' && pathname === '/api/chat')
+        return route(apiChatList)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/chat')
+        return route(apiChatSend)(request, response)
+
+    if(request.method === 'GET' && pathname === '/api/chat/unread')
+        return route(apiChatUnread)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/chat/read')
+        return route(apiChatRead)(request, response)
+
+    if(request.method === 'POST' && pathname === '/api/chat/system')
+        return route(apiChatSystem)(request, response)
+
     if(request.method === 'GET' && pathname === '/api/points')
         return route(apiPoints)(request, response)
 
@@ -1280,6 +1925,10 @@ function handleRequest(request, response)
     if(request.method === 'POST' && pathname === '/api/advisor')
         return route(apiAdvisor)(request, response)
 
+    // 边牧「阿牧」：同一个 DeepSeek 代理，换一套狗的人设
+    if(request.method === 'POST' && pathname === '/api/dog')
+        return route(apiDogChat)(request, response)
+
     return sendJson(response, 404, { error: 'notFound' })
 }
 
@@ -1295,9 +1944,13 @@ setInterval(() =>
 
         db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now)
 
-        for(const [ key, record ] of loginFails)
-            if(now > record.until)
+        for(const [ key, list ] of loginFails)
+            if(!pruneTimes(list, now, LOGIN_SLOWDOWN_WINDOW).length)
                 loginFails.delete(key)
+
+        for(const [ ip, list ] of loginIpFails)
+            if(!pruneTimes(list, now, LOGIN_IP_FAIL_WINDOW).length)
+                loginIpFails.delete(ip)
 
         for(const [ ip, list ] of registerIpLog)
         {
@@ -1338,7 +1991,7 @@ else
     console.log('⚠️  没找到 certs/ 证书，退回 HTTP')
 }
 
-server.listen(PORT, () =>
+server.listen(PORT, HOST, () =>
 {
-    console.log(`🚀 账户服务已启动：http://localhost:${PORT}（接口都在 /api/ 下）`)
+    console.log(`🚀 账户服务已启动：http://${HOST}:${PORT}（接口都在 /api/ 下）`)
 })

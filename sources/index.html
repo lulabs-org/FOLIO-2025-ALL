@@ -33,20 +33,6 @@
     <meta name="apple-mobile-web-app-title" content="Bruno's" />
     <link rel="manifest" href="/favicons/site.webmanifest" />
 
-    <!-- 预载资源（compressed + ktx 版本，和 VITE_COMPRESSED=1 匹配）-->
-    <link rel="preconnect" href="https://dinghaochen.me" crossorigin>
-    <link rel="preload" href="./respawns/respawnsReferences-compressed.glb?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./behindTheScene/stars.ktx?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./intro/sound.ktx?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./palette.ktx?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./character/character-compressed.glb?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./terrain/terrain-compressed.glb?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./vehicle/revuelto-compressed.glb?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./areas/areas-compressed.glb?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./garden/stoneFence-compressed.glb?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./fences/bambooFence-compressed.glb?cb=1" as="fetch" crossorigin>
-    <link rel="preload" href="./terrain/terrain.ktx?cb=1" as="fetch" crossorigin>
-    
     <!-- Analytics -->
     <script async src="https://www.googletagmanager.com/gtag/js?id=G-JMSN30BQ5J"></script>
     <script>
@@ -56,8 +42,37 @@
 
         gtag('config', '%VITE_ANALYTICS_TAG%');
     </script>
+
+    <style>
+        /* 轻量首屏：在 JS/CSS 包下载完成前立即显示，3D 首帧后淡出 */
+        html, body { margin: 0; background: #05070d; }
+        .boot-splash { position: fixed; inset: 0; z-index: 9999; display: flex; align-items: center; justify-content: center; background: radial-gradient(circle at 50% 40%, #0d1424 0, #05070d 70%); color: #e8f4ff; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; transition: opacity .5s ease, visibility .5s ease; }
+        .boot-splash__inner { display: flex; flex-direction: column; align-items: center; gap: 18px; transform: translateY(-6vh); }
+        .boot-splash__title { font-size: clamp(48px, 10vw, 96px); font-weight: 700; letter-spacing: .35em; padding-left: .35em; color: #f4f8ff; text-shadow: 0 0 28px rgba(232, 142, 255, .45); }
+        .boot-splash__bar { width: min(240px, 52vw); height: 2px; background: rgba(232, 244, 255, .14); overflow: hidden; }
+        .boot-splash__bar span { display: block; width: 40%; height: 100%; background: linear-gradient(90deg, transparent, #e88eff, transparent); animation: boot-slide 1.25s ease-in-out infinite; }
+        .boot-splash__note { font-size: 12px; letter-spacing: .28em; color: rgba(232, 244, 255, .55); }
+        html.is-booted .boot-splash { opacity: 0; visibility: hidden; }
+        @keyframes boot-slide { 0% { transform: translateX(-120%); } 100% { transform: translateX(320%); } }
+        @media (prefers-reduced-motion: reduce) { .boot-splash__bar span { animation: none; width: 100%; opacity: .5; } }
+    </style>
 </head>
 <body>
+
+    <div class="boot-splash" role="status" aria-live="polite">
+        <div class="boot-splash__inner">
+            <div class="boot-splash__title">FOLIO</div>
+            <div class="boot-splash__bar"><span></span></div>
+            <div class="boot-splash__note">正在载入 3D 世界</div>
+        </div>
+    </div>
+    <script>
+        setTimeout(function () {
+            var note = document.querySelector('.boot-splash__note')
+            if (note && !document.documentElement.classList.contains('is-booted'))
+                note.textContent = '网络较慢，仍在加载…'
+        }, 20000)
+    </script>
 
     <!-- Account: 注册 / 登录（没登录之前不给操作权，背后就是游戏实景） -->
     <div class="js-account account">
@@ -96,6 +111,7 @@
                                 <svg class="account-reveal-slash" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20 20 4" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
                             </button>
                         </div>
+                        <div class="js-account-password-timer account-timer is-hidden" aria-hidden="true"></div>
                     </div>
 
                     <div class="account-field">
@@ -1035,6 +1051,34 @@
                         </div>
 
                         <iframe class="js-commandbase-frame commandbase-frame js-main-focus" src="about:blank" title="DeepTutor" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Dog / 竹子围栏的边牧「阿牧」→ 对话（后端转发 DeepSeek） -->
+            <div class="js-modal modal dog" data-name="dog">
+                <div class="container">
+                    <div class="content">
+                        <div class="dog-bar">
+                            <div class="dog-bar-text">
+                                <span class="title">竹子围栏 · 边牧「阿牧」</span>
+                                <span class="hint">按 Q 说话（中文问中文答）· 按 K 自己控制它走路，空格跳、T 站起来</span>
+                            </div>
+                            <div class="dog-bar-actions">
+                                <button class="js-dog-voice dog-voice" type="button">🔊 朗读开</button>
+                                <button class="js-close close">
+                                    <img class="icon is-default" src="ui/close.svg" loading="lazy">
+                                    <span class="icon is-xbox">A</span>
+                                </button>
+                            </div>
+                        </div>
+
+                        <div class="js-dog-messages dog-messages"></div>
+
+                        <form class="js-dog-form dog-form">
+                            <input class="js-dog-input dog-input js-main-focus" type="text" maxlength="200" autocomplete="off" placeholder="和狗狗说点什么…">
+                            <button class="dog-send" type="submit">说</button>
+                        </form>
                     </div>
                 </div>
             </div>

@@ -56,6 +56,7 @@ import { Options } from './Options.js'
 import gsap from 'gsap'
 import { Map } from './Map.js'
 import { Points } from './Points.js'
+import { RemotePlayers } from './RemotePlayers.js'
 
 export class Game
 {
@@ -116,6 +117,15 @@ export class Game
         this.canvasElement = this.domElement.querySelector('.js-canvas')
         document.documentElement.classList.add('is-started')
 
+        // 回访加速：生产构建注册 Service Worker；开发服务器不注册
+        if(import.meta.env.PROD && 'serviceWorker' in navigator)
+        {
+            window.addEventListener('load', () =>
+            {
+                navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {})
+            })
+        }
+
         // First batch for intro
         this.scene = new THREE.Scene()
         this.debug = new Debug()
@@ -155,7 +165,8 @@ export class Game
 
         ])
         this.options = new Options()
-        this.respawns = new Respawns(import.meta.env.VITE_PLAYER_SPAWN || 'landing')
+        // 未配置出生点时落在叶老师的地盘（无导弹区）；territory.json 的 spawn 也把 landing 覆盖到同一片地
+        this.respawns = new Respawns(import.meta.env.VITE_PLAYER_SPAWN || 'territoryYeJun')
         this.view = new View()
         this.rendering.setPostprocessing()
         this.rendering.start()
@@ -172,6 +183,9 @@ export class Game
         this.explosions = new Explosions()
         this.world = new World()
 
+        // 轻量首屏：3D 首帧后淡出；物理引擎与高清模型继续在其后后台加载
+        this.ticker.wait(2, () => document.documentElement.classList.add('is-booted'))
+
         // Load and init RAPIER
         const rapierPromise = import('@dimforge/rapier3d')
 
@@ -180,7 +194,6 @@ export class Game
             [
                 [ 'foliageTexture',                        `foliage/foliageSDF.${compressedTextureExtension}${cb}`,                              compressedTextureFormat, (resource) => { resource.minFilter = THREE.NearestFilter; resource.magFilter = THREE.NearestFilter; resource.generateMipmaps = false; } ],
                 [ 'bushesReferences',                      `bushes/bushesReferences${compressedModelSuffix}.glb${cb}`,                           'gltf' ],
-                [ 'vehicle',                               `vehicle/revuelto${compressedModelSuffix}.glb${cb}`,                                  'gltf' ],
                 // 可驾驶的船（低模，未压缩）
                 [ 'boatModel',                             `boat/boat.glb${cb}`,                                                                 'gltf' ],
                 [ 'playgroundVisual',                      `playground/playgroundVisual${compressedModelSuffix}.glb${cb}`,                       'gltf' ],
@@ -201,7 +214,6 @@ export class Game
                 [ 'cherryTreesVisualModel',                `cherryTrees/cherryTreesVisual${compressedModelSuffix}.glb${cb}`,                     'gltf' ],
                 [ 'cherryTreesReferencesModel',            `cherryTrees/cherryTreesReferences${compressedModelSuffix}.glb${cb}`,                 'gltf' ],
                 [ 'sceneryModel',                          `scenery/scenery${compressedModelSuffix}.glb${cb}`,                                   'gltf' ],
-                [ 'areasModel',                            `areas/areas${compressedModelSuffix}.glb${cb}`,                                       'gltf' ],
                 [ 'poleLightsModel',                       `poleLights/poleLights${compressedModelSuffix}.glb${cb}`,                             'gltf' ],
                 [ 'whisperFlameTexture',                   `whispers/whisperFlame.${compressedTextureExtension}${cb}`,                           compressedTextureFormat, (resource) => { resource.minFilter = THREE.LinearFilter; resource.magFilter = THREE.LinearFilter; resource.generateMipmaps = false } ],
                 [ 'satanStarTexture',                      `areas/satanStar.${compressedTextureExtension}${cb}`,                                 compressedTextureFormat, (resource) => { resource.minFilter = THREE.LinearFilter; resource.magFilter = THREE.LinearFilter; resource.generateMipmaps = false } ],
@@ -220,9 +232,9 @@ export class Game
                 [ 'careerUzikTexture',                     `career/careerUzik.${compressedTextureExtension}${cb}`,                               compressedTextureFormat, (resource) => { resource.flipY = false; resource.minFilter = THREE.LinearFilter; resource.magFilter = THREE.LinearFilter; resource.generateMipmaps = false; resource.wrapS = THREE.ClampToEdgeWrapping; resource.wrapT = THREE.ClampToEdgeWrapping; } ],
                 [ 'timeMachineScreenMGSTexture',           `timeMachine/timeMachineScreenMGS.${compressedTextureExtension}${cb}`,                compressedTextureFormat, (resource) => { resource.minFilter = THREE.NearestFilter; resource.magFilter = THREE.NearestFilter; resource.generateMipmaps = false; resource.wrapS = THREE.ClampToEdgeWrapping; resource.wrapT = THREE.ClampToEdgeWrapping; resource.colorSpace = THREE.SRGBColorSpace; } ],
                 [ 'timeMachineScreenFolioTexture',         `timeMachine/timeMachineScreenFolio.${compressedTextureExtension}${cb}`,              compressedTextureFormat, (resource) => { resource.minFilter = THREE.NearestFilter; resource.magFilter = THREE.NearestFilter; resource.generateMipmaps = false; resource.wrapS = THREE.ClampToEdgeWrapping; resource.wrapT = THREE.ClampToEdgeWrapping; resource.colorSpace = THREE.SRGBColorSpace; } ],
-                [ 'characterModel',                        `character/character${compressedModelSuffix}.glb${cb}`,                               'gltf' ],
                 [ 'pandoraFenceModel', `fences/bambooFence${compressedModelSuffix}.glb${cb}`, 'gltf' ],
-                
+                // 指挥基地：AI 对话终端（已用 simplify-model.js 减面压贴图，不走 -compressed 后缀）
+                [ 'commandBaseModel', `base/commandbase.glb${cb}`, 'gltf' ],
             ],
             (toLoad, total) =>
             {
@@ -252,6 +264,8 @@ export class Game
         this.title = new Title()
         // this.monitoring = new Monitoring()
         this.world.step(1)
+        this.world.loadDeferredResources()
+        this.remotePlayers = new RemotePlayers()
         this.points = new Points()
 
         this.commandBase = null

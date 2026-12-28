@@ -9,8 +9,9 @@ import { Account } from '../Account.js'
  * - 每帧用 territory.json 的 rect 判断车辆是否在地盘内
  * - 进入即开始倒计时，倒计时中离开 → 取消，导弹与警告环消失
  * - 倒计时结束 → 在车辆当前位置引爆，复用爆炸箱的 fireballs（火焰球 + 冲击波，会把车炸飞）
- * - 引爆后延迟片刻把车传送回默认出生点；出生点就在地盘内，于是自动开始下一轮，循环被炸
- * - 登录账号名（用户名或昵称）命中 .env 的 VITE_MISSILE_IMMUNE 关键词（不分大小写）不攻击：在盘内也一直免疫
+ * - 引爆后延迟片刻把车传送回默认出生点；territory.json 的 spawn 已把 landing 挪进叶老师的地盘
+ *   （无导弹区），回去就安全，不会再次被锁定、也就不会循环被炸
+ * - 登录账号被账号服务标记时，在盘内也一直免疫
  *
  * 参数见 static/territory/territory.json 的 defense 字段
  */
@@ -120,13 +121,16 @@ export class TerritoryDefense
 
     isProtected()
     {
-        // 豁免只看「真正登录进来的账号名」——不从地址栏 ?user= 取，否则谁都能蹭免死
+        // 只看真正登录进来的账号，不从地址栏 ?user= 取，避免被绕过
         const user = Account.getInstance()?.user
 
         if(!user)
             return false
 
-        // 免疫关键词放本机 .env（VITE_MISSILE_IMMUNE，已 gitignore，不入库）；未配置 = 无人豁免
+        // 账号服务登录时下发的标记优先；旧的构建时变量继续兼容
+        if(user.immune === true)
+            return true
+
         const immune = (import.meta.env.VITE_MISSILE_IMMUNE ?? '').toLowerCase()
 
         if(immune === '')
@@ -305,7 +309,7 @@ export class TerritoryDefense
         if(!this.game.player)
             return
 
-        // 出生点（默认 landing，就在地盘内 → 会被循环炸）
+        // 送回默认出生点（landing 已被 territory.json 覆盖到叶老师的地盘 = 无导弹区，落地即安全）
         const respawn = this.game.respawns.getDefault()
 
         this.game.physicalVehicle.moveTo(respawn.position, respawn.rotation)
