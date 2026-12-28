@@ -22,6 +22,7 @@ const territories = [
     { name: '陈艾琳', color: '#d500f9', rect: { x0: -96,   x1: -12,   z0: -6,    z1: 46 } },
     { name: '黄骁',   color: '#b0bec5', rect: { x0: -94,   x1: -74,   z0: 81,    z1: 95 } },
     { name: '叶俊',   color: '#ff1744', rect: { x0: -42,   x1: 10,    z0: -8,    z1: 22 } },
+    { name: '张老师', color: '#ff6d00', rect: { x0: -27,   x1: -7,    z0: -72,   z1: -42 } },
 ]
 
 const toPx = (x) => (x / SIZE + 0.5) * IMG
