@@ -134,8 +134,6 @@ export class World
             [ 'characterModelMoon', `character/moon-man-rigged.glb${cb}`, 'gltf' ],
             [ 'vehicle', `vehicle/revuelto${suffix}.glb${cb}`, 'gltf' ],
             [ 'areasModel', `areas/areas${suffix}.glb${cb}`, 'gltf' ],
-            [ 'spidermanModel', `spiderman/spiderman${suffix}.glb${cb}`, 'gltf' ],
-            [ 'dogModel', `dog/dog${suffix}.glb${cb}`, 'gltf' ],
         ]).then((resources) =>
         {
             this.game.resources = { ...resources, ...this.game.resources }
@@ -147,12 +145,8 @@ export class World
             if(resources.characterModelMoon && this.game.character)
                 this.game.character.setModel(resources.characterModelMoon)
 
-            // 纯装饰模型：资源到位再建，失败就不出现，不影响玩法
-            if(resources.spidermanModel && !this.spiderman)
-                this.spiderman = new Spiderman()
-
-            if(resources.dogModel && !this.dog)
-                this.dog = new Dog()
+            // 蜘蛛侠 / 柯基：交给 Game.loadLateResources 在连上服务器后加载
+            // （这里再加载一遍会重复下载与解析，实测会压住 WS open 回调）
 
             if(this.visualVehicle && this.visualVehicle.__progressiveStub)
                 this.visualVehicle = new VisualVehicle(resources.vehicle.scene)
