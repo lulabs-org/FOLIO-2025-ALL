@@ -126,8 +126,8 @@ export class World
 
         this.game.resourcesLoader.load([
             // 角色模型最大，排在最前面先下载，下车时基本已就绪
-            // 地球用人类，月球用宇航员，两套模型骨架与动作一致
-            [ 'characterModel', `character/man-rigged.glb${cb}`, 'gltf' ],
+            // 地球用玩家自己的宇航员模型，月球沿用主干的人形宇航员
+            [ 'characterModel', `character/astronaut${suffix}.glb${cb}`, 'gltf' ],
             [ 'characterModelMoon', `character/moon-man-rigged.glb${cb}`, 'gltf' ],
             [ 'vehicle', `vehicle/revuelto${suffix}.glb${cb}`, 'gltf' ],
             [ 'areasModel', `areas/areas${suffix}.glb${cb}`, 'gltf' ],

@@ -138,16 +138,54 @@ export class Character
         const mixer = new THREE.AnimationMixer(model)
         const animations = {}
 
-        for(const name in this.clipNames)
+        // 宇航员模型只有 Walk / Run 两段动画（没有 idle / 跳跃），需要一层适配：
+        // 待机定格在走循环里「两脚并拢」的那一帧，走路用 Walk，跑/冲刺用 Run
+        const walkClip = THREE.AnimationClip.findByName(resource.animations, 'Walk')
+        const runClip = THREE.AnimationClip.findByName(resource.animations, 'Run')
+        let idleTime
+
+        if(walkClip && ! THREE.AnimationClip.findByName(resource.animations, this.clipNames.idle))
         {
-            const clip = THREE.AnimationClip.findByName(resource.animations, this.clipNames[name])
+            const clipFor = {
+                idle: walkClip,
+                walk: walkClip,
+                jog: runClip ?? walkClip,
+                sprint: runClip ?? walkClip,
+                jumpStart: walkClip,
+                jumpLoop: runClip ?? walkClip,
+                jumpLand: walkClip
+            }
 
-            if(! clip)
-                continue
+            for(const name in clipFor)
+            {
+                // 同一段 clip 直接复用会拿到同一个 action，必须 clone 成独立 clip
+                const clip = clipFor[name].clone()
+                clip.name = name
 
-            const action = mixer.clipAction(clip)
-            action.__name = name
-            animations[name] = action
+                const action = mixer.clipAction(clip)
+                action.__name = name
+                animations[name] = action
+            }
+
+            // 模型自带约 0.27m 悬空：采样一整圈走循环，把脚底压到地面
+            this.alignFeetToGround(model, mixer, walkClip)
+
+            // 站定时定格在「两脚并拢」那一帧，否则站着像还在迈步
+            idleTime = this.findIdlePoseTime(model, mixer, walkClip)
+        }
+        else
+        {
+            for(const name in this.clipNames)
+            {
+                const clip = THREE.AnimationClip.findByName(resource.animations, this.clipNames[name])
+
+                if(! clip)
+                    continue
+
+                const action = mixer.clipAction(clip)
+                action.__name = name
+                animations[name] = action
+            }
         }
 
         mixer.addEventListener('finished', (event) =>
@@ -158,7 +196,8 @@ export class Character
         this.rigs[variant] = {
             model: model,
             mixer: mixer,
-            animations: animations
+            animations: animations,
+            idleTime: idleTime
         }
 
         // 第一套模型到位就直接穿上
@@ -168,6 +207,111 @@ export class Character
         // 模型到位时如果人已经下车了，补上待机动作
         if(this.active)
             this.setAnimation('idle')
+    }
+
+    /**
+     * 蒙皮模型对齐地面：
+     * 直接量包围盒只能拿到绑定姿势，脚底不一定在 y = 0（这个宇航员模型浮了约 0.27m）。
+     * 把走循环采样一圈，取脚底最低的一帧，再把模型整体下移，让人真正踩在地上。
+     */
+    alignFeetToGround(model, mixer, walkClip)
+    {
+        if(model.userData.feetAligned)
+            return
+
+        const box = new THREE.Box3()
+
+        const measureMinY = () =>
+        {
+            model.updateMatrixWorld(true)
+            box.makeEmpty()
+
+            model.traverse((child) =>
+            {
+                if(child.isSkinnedMesh)
+                {
+                    child.computeBoundingBox()
+                    box.union(child.boundingBox.clone().applyMatrix4(child.matrixWorld))
+                }
+                else if(child.isMesh)
+                    box.union(new THREE.Box3().setFromObject(child))
+            })
+
+            return box.min.y
+        }
+
+        const probe = mixer.clipAction(walkClip.clone())
+        probe.play()
+
+        let minY = Infinity
+        const steps = 16
+
+        for(let i = 0; i < steps; i++)
+        {
+            mixer.setTime(walkClip.duration * i / steps)
+            minY = Math.min(minY, measureMinY())
+        }
+
+        probe.stop()
+        mixer.setTime(0)
+
+        if(Number.isFinite(minY) && Math.abs(minY) > 0.001)
+        {
+            for(const child of model.children)
+                child.position.y -= minY
+
+            console.log('[Character] 脚底对齐地面，下移', minY.toFixed(3), 'm')
+        }
+
+        model.userData.feetAligned = true
+    }
+
+    /**
+     * 模型没有独立的 idle 动画，所以从走循环里挑一帧「两脚并拢」的姿势：
+     * 停在任意一帧会定格成迈了一半步的样子，看着像站着还在走。
+     */
+    findIdlePoseTime(model, mixer, walkClip)
+    {
+        const leftFoot = model.getObjectByName('LeftFoot')
+        const rightFoot = model.getObjectByName('RightFoot')
+
+        if(! leftFoot || ! rightFoot)
+            return 0
+
+        const probe = mixer.clipAction(walkClip.clone())
+        probe.play()
+
+        const left = new THREE.Vector3()
+        const right = new THREE.Vector3()
+
+        let bestTime = 0
+        let bestSpread = Infinity
+        const steps = 24
+
+        for(let i = 0; i < steps; i++)
+        {
+            const time = walkClip.duration * i / steps
+
+            mixer.setTime(time)
+            model.updateMatrixWorld(true)
+
+            left.setFromMatrixPosition(leftFoot.matrixWorld)
+            right.setFromMatrixPosition(rightFoot.matrixWorld)
+
+            // 两脚沿前进方向（模型局部 +Z）的距离，越小越接近并腿站立
+            const spread = Math.abs(left.z - right.z)
+
+            if(spread < bestSpread)
+            {
+                bestSpread = spread
+                bestTime = time
+            }
+        }
+
+        probe.stop()
+        mixer.setTime(0)
+
+        return bestTime
     }
 
     /**
@@ -187,6 +331,8 @@ export class Character
         this.mixer = rig.mixer
         this.animations = rig.animations
         this.current = null
+        // 只有宇航员这种「没有独立 idle」的模型才有定格时间，人形模型为 undefined
+        this.idleTime = rig.idleTime
 
         if(this.active)
             this.setAnimation('idle')
@@ -422,12 +568,18 @@ export class Character
         const previousAction = this.animations[this.current]
         const loop = typeof options.loop !== 'undefined' ? options.loop : true
         const fade = typeof options.fade !== 'undefined' ? options.fade : 0.2
-        const timeScale = typeof options.timeScale !== 'undefined' ? options.timeScale : 1
+        // 没有独立 idle 的模型（宇航员）站定时定格，不然会一直原地迈步
+        const defaultTimeScale = name === 'idle' && this.idleTime !== undefined ? 0 : 1
+        const timeScale = typeof options.timeScale !== 'undefined' ? options.timeScale : defaultTimeScale
 
         action.reset()
         action.setLoop(loop ? THREE.LoopRepeat : THREE.LoopOnce, loop ? Infinity : 1)
         action.clampWhenFinished = ! loop
         action.timeScale = timeScale
+
+        if(name === 'idle' && this.idleTime !== undefined)
+            action.time = this.idleTime
+
         action.setEffectiveWeight(1)
         action.fadeIn(fade)
         action.play()
