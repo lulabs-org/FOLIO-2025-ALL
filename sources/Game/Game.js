@@ -116,13 +116,30 @@ export class Game
         this.canvasElement = this.domElement.querySelector('.js-canvas')
         document.documentElement.classList.add('is-started')
 
-        // 回访加速：生产构建注册 Service Worker；开发服务器不注册
+        // 回访加速：生产构建注册 Service Worker；开发服务器自动清理可能残留的旧 SW 与缓存
         if(import.meta.env.PROD && 'serviceWorker' in navigator)
         {
             window.addEventListener('load', () =>
             {
                 navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {})
             })
+        }
+        else if(import.meta.env.DEV && 'serviceWorker' in navigator)
+        {
+            navigator.serviceWorker.getRegistrations()
+                .then((registrations) => Promise.all(registrations.map((registration) => registration.unregister())))
+                .catch(() => {})
+
+            if('caches' in window)
+            {
+                caches.keys()
+                    .then((keys) => Promise.all(
+                        keys
+                            .filter((key) => key.startsWith('folio-runtime-'))
+                            .map((key) => caches.delete(key))
+                    ))
+                    .catch(() => {})
+            }
         }
 
         // First batch for intro

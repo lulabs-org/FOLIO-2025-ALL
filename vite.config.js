@@ -20,6 +20,18 @@ export default ({ mode }) =>
     publicDir: '../static/', // Path from "root" to static assets (files that are served as they are)
     base: './', // Public path (what's after the domain)
     define,
+    optimizeDeps:
+    {
+        // 提前预构建核心与动态导入的依赖，避免运行期才发现依赖触发二次重构建导致 504 (Outdated Optimize Dep)
+        include:
+        [
+            '@dimforge/rapier3d',
+            'three/webgpu',
+            'three/tsl',
+            'three/addons/lines/webgpu/Line2.js',
+            'three/examples/jsm/lines/webgpu/Line2.js',
+        ],
+    },
     server:
     {
         // https: true,
