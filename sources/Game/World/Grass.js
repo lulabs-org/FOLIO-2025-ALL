@@ -2,6 +2,7 @@ import * as THREE from 'three/webgpu'
 import { Game } from '../Game.js'
 import { mul, max, step, output, color, sin, smoothstep, mix, matcapUV, float, mod, texture, transformNormalToView, uniformArray, varying, vertexIndex, rotateUV, cameraPosition, vec4, atan, vec3, vec2, modelWorldMatrix, Fn, attribute, uniform, normalWorld } from 'three/tsl'
 import { MeshDefaultMaterial } from '../Materials/MeshDefaultMaterial.js'
+import { getClearRects } from './territoryClear.js'
 
 export class Grass
 {
@@ -92,6 +93,13 @@ export class Grass
     setMaterial()
     {
         this.center = uniform(new THREE.Vector2())
+        // 「划地盘」清除矩形：矩形内草叶整株藏起（压到领地地板下）；退化矩形 = 不生效
+        this.clearRect = uniform(new THREE.Vector4(0, 0, -1000, -1000))
+        getClearRects().then((rects) =>
+        {
+            if(rects[0])
+                this.clearRect.value.set(rects[0].minX, rects[0].minZ, rects[0].maxX, rects[0].maxZ)
+        })
         // this.tracksDelta = uniform(new THREE.Vector2())
 
         const vertexLoopIndex = varying(vertexIndex.toFloat().mod(3))
@@ -150,6 +158,11 @@ export class Grass
             const worldPosition = modelWorldMatrix.mul(position3)
             bladePosition.assign(worldPosition.xz)
 
+            // 清除矩形内的草叶压下去（与 hidden 同机制藏到 100m 上）
+            const dClearMin = bladePosition.sub(this.clearRect.xy)
+            const dClearMax = this.clearRect.zw.sub(bladePosition)
+            const inClear = step(0, dClearMin.x).mul(step(0, dClearMin.y)).mul(step(0, dClearMax.x)).mul(step(0, dClearMax.y))
+
             // Height
             const heightVariation = texture(this.game.noises.perlin, bladePosition.mul(0.0321)).r.add(0.5)
             const height = this.bladeHeight
@@ -176,7 +189,7 @@ export class Grass
             vertexPosition.addAssign(vec3(wind.x, 0, wind.y))
 
             // Hide (far above)
-            vertexPosition.y.addAssign(hidden.mul(100))
+            vertexPosition.y.addAssign(hidden.mul(100).add(inClear.mul(100)))
 
             return vertexPosition
         })()

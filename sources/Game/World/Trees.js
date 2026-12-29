@@ -1,13 +1,15 @@
 import * as THREE from 'three/webgpu'
 import { Game } from '../Game.js'
 import { Foliage } from './Foliage.js'
+import { inAnyRect } from './territoryClear.js'
 import { color, uniform } from 'three/tsl'
 
 export class Trees
 {
-    constructor(name, visual, references, colorA, colorB)
+    constructor(name, visual, references, colorA, colorB, clearRects = [])
     {
         this.game = Game.getInstance()
+        this.clearRects = clearRects
 
         // Debug
         if(this.game.debug.active)
@@ -58,9 +60,16 @@ export class Trees
         let i = 0
         for(const treeReference of this.references)
         {
+            // 「划地盘」清除矩形内的树干实例丢弃
+            if(inAnyRect(treeReference.position.x, treeReference.position.z, this.clearRects))
+                continue
+
             this.bodies.setMatrixAt(i, treeReference.matrix)
             i++
         }
+
+        this.bodies.count = i
+        this.bodies.instanceMatrix.needsUpdate = true
 
         this.game.scene.add(this.bodies)
     }
@@ -83,7 +92,7 @@ export class Trees
 
         const leavesColorANode = uniform(color(this.colorA))
         const leavesColorBNode = uniform(color(this.colorB))
-        this.leaves = new Foliage(references, leavesColorANode, leavesColorBNode, true)
+        this.leaves = new Foliage(references, leavesColorANode, leavesColorBNode, true, this.clearRects)
 
         // Debug
         if(this.game.debug.active)
@@ -101,6 +110,10 @@ export class Trees
     {
         for(const treeReference of this.references)
         {
+            // 清除矩形内的树连碰撞体一起移除，不留隐形墙
+            if(inAnyRect(treeReference.position.x, treeReference.position.z, this.clearRects))
+                continue
+
             this.game.objects.add(
                 null,
                 {

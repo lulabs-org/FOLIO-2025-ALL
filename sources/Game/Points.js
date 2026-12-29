@@ -29,7 +29,7 @@ const RECENT_TARGETS_KEY = 'folioRecentTargets'
  */
 export class Points
 {
-    static PANES = [ 'overview', 'rankings', 'ledger', 'transfer', 'rules' ]
+    static PANES = [ 'overview', 'rankings', 'ledger', 'transfer', 'rules', 'chat' ]
 
     constructor()
     {
@@ -41,6 +41,13 @@ export class Points
         this.username = ''
         this.account = null
         this.pointsReady = false
+        this.chatMessages = []
+        this.chatSince = 0
+        this.chatDraft = ''
+        this.chatPending = false
+        this.chatUnread = 0
+        this.chatTimer = null
+        this.chatUnreadTimer = null
         this.ranking = []
         this.onlineUsernames = new Set()
         this.presenceSignature = ''
@@ -178,24 +185,34 @@ export class Points
                 <span class="points-rank js-points-rank">#1</span>
                 <span class="points-net js-points-net" role="img"></span>
                 <span class="points-flow js-points-flow"></span>
+                <span class="points-dot js-points-dot" hidden></span>
             </button>
 
             <span class="points-float js-points-float"></span>
 
             <div class="points-panel js-points-panel" role="dialog" aria-modal="false" aria-labelledby="points-title">
                 <header class="points-head">
+                    <span class="profile-avatar js-profile-avatar" aria-hidden="true">P</span>
                     <div class="titles">
-                        <div class="title" id="points-title" data-i18n="points.title">Points</div>
+                        <div class="title-row">
+                            <span class="title js-profile-name" id="points-title">Player</span>
+                        </div>
                         <div class="sub js-points-sub">Rookie · 0 / 400</div>
+                    </div>
+                    <div class="profile-level" aria-hidden="true">
+                        <span class="profile-level-num js-profile-level">1</span>
+                        <span class="profile-level-label">LV</span>
                     </div>
                     <button class="points-close js-points-close" data-i18n-aria="points.close">&#215;</button>
                 </header>
+                <div class="profile-track" aria-hidden="true"><span class="profile-fill js-profile-fill"></span></div>
                 <nav class="points-tabs" role="tablist" aria-label="Points">
                     <button class="js-points-tab is-active" role="tab" aria-selected="true" aria-controls="points-pane-overview" id="points-tab-overview" tabindex="0" data-pane="overview" data-i18n="points.tab.overview">Overview</button>
                     <button class="js-points-tab" role="tab" aria-selected="false" aria-controls="points-pane-rankings" id="points-tab-rankings" tabindex="-1" data-pane="rankings" data-i18n="points.tab.rankings">Rankings</button>
                     <button class="js-points-tab" role="tab" aria-selected="false" aria-controls="points-pane-ledger" id="points-tab-ledger" tabindex="-1" data-pane="ledger" data-i18n="points.tab.ledger">Ledger</button>
                     <button class="js-points-tab" role="tab" aria-selected="false" aria-controls="points-pane-transfer" id="points-tab-transfer" tabindex="-1" data-pane="transfer" data-i18n="points.tab.transfer">Transfer</button>
                     <button class="js-points-tab" role="tab" aria-selected="false" aria-controls="points-pane-rules" id="points-tab-rules" tabindex="-1" data-pane="rules" data-i18n="points.tab.rules">Rules</button>
+                    <button class="js-points-tab" role="tab" aria-selected="false" aria-controls="points-pane-chat" id="points-tab-chat" tabindex="-1" data-pane="chat">Chat</button>
                 </nav>
                 <div class="points-body js-points-body">
                     <section class="points-pane js-points-pane" role="tabpanel" id="points-pane-overview" aria-labelledby="points-tab-overview" data-pane="overview"></section>
@@ -203,6 +220,7 @@ export class Points
                     <section class="points-pane js-points-pane" role="tabpanel" id="points-pane-ledger" aria-labelledby="points-tab-ledger" data-pane="ledger" hidden></section>
                     <section class="points-pane js-points-pane" role="tabpanel" id="points-pane-transfer" aria-labelledby="points-tab-transfer" data-pane="transfer" hidden></section>
                     <section class="points-pane js-points-pane" role="tabpanel" id="points-pane-rules" aria-labelledby="points-tab-rules" data-pane="rules" hidden></section>
+                    <section class="points-pane js-points-pane" role="tabpanel" id="points-pane-chat" aria-labelledby="points-tab-chat" data-pane="chat" hidden></section>
                 </div>
             </div>
         `
@@ -218,9 +236,14 @@ export class Points
         this.rankElement = this.element.querySelector('.js-points-rank')
         this.netElement = this.element.querySelector('.js-points-net')
         this.flowElement = this.element.querySelector('.js-points-flow')
+        this.chatDotElement = this.element.querySelector('.js-points-dot')
         this.floatElement = this.element.querySelector('.js-points-float')
         this.panelElement = this.element.querySelector('.js-points-panel')
         this.subElement = this.element.querySelector('.js-points-sub')
+        this.profileNameElement = this.element.querySelector('.js-profile-name')
+        this.profileAvatarElement = this.element.querySelector('.js-profile-avatar')
+        this.profileLevelElement = this.element.querySelector('.js-profile-level')
+        this.profileFillElement = this.element.querySelector('.js-profile-fill')
         this.bodyElement = this.element.querySelector('.js-points-body')
         this.tabElements = [ ...this.element.querySelectorAll('.js-points-tab') ]
         this.paneElements = [ ...this.element.querySelectorAll('.js-points-pane') ]
@@ -329,6 +352,11 @@ export class Points
         this.nickname = account.user.nickname || account.user.username
         this.isAdmin = account.user.role === 'admin'
         this.pointsReady = true
+        this.renderProfile()
+
+        // Chat 未读数轮询：面板关着也要更新徽章红点
+        this.refreshChatUnread()
+        this.chatUnreadTimer = window.setInterval(() => this.refreshChatUnread(), 20000)
 
         this.setNetwork()
         this.syncState()
@@ -496,6 +524,7 @@ export class Points
                 this.nickname = data.user.nickname
 
             this.isAdmin = data.user.role === 'admin'
+            this.renderProfile()
         }
 
         this.applyBalance(data.balance)
@@ -1023,6 +1052,9 @@ export class Points
             this.tierIndex = index
             this.sounds.level.play()
 
+            // 系统播报：升段写进 Chat，所有人可见（服务端按钱包积分复核段位）
+            this.account?.request?.('/api/chat/system', { body: { kind: 'tier' } })
+
             this.element.classList.add('is-levelup')
             window.setTimeout(() => this.element.classList.remove('is-levelup'), 1800)
 
@@ -1092,6 +1124,11 @@ export class Points
             : `${this.state.balance.toLocaleString('en-US')} · ${I18n.t('points.maxTier')}`
 
         this.subElement.textContent = `${tierLabel(tier.name)} · ${nextText}`
+
+        // 面板头部：等级、档内进度、头像配色（名字与首字母交给 renderProfile）
+        this.profileLevelElement.textContent = index + 1
+        this.profileFillElement.style.width = `${(within * 100).toFixed(1)}%`
+        this.profileAvatarElement.style.setProperty('--tier-color', color)
     }
 
     renderHud()
@@ -1135,6 +1172,17 @@ export class Points
         }, 4000)
     }
 
+    // ---- 个人资料 ----
+
+    // 昵称与首字母头像（彩蛋播完也回到这里）
+    renderProfile()
+    {
+        const name = this.nickname || this.username || 'Player'
+
+        this.profileNameElement.textContent = name
+        this.profileAvatarElement.textContent = name.slice(0, 1).toUpperCase()
+    }
+
     // ---- 面板 ----
 
     togglePanel(force)
@@ -1158,10 +1206,16 @@ export class Points
             const activeTab = this.tabElements.find((tab) => tab.classList.contains('is-active'))
             const focusTarget = activeTab || this.panelElement.querySelector('.js-points-close')
             focusTarget?.focus({ preventScroll: true })
+
+            // 停在 Chat 页时补拉一次最新消息（轮询由 setPane 负责挂上）
+            if(this.activePane === 'chat')
+                this.fetchChat()
         }
         else
         {
             this.game.unblockNametags('points')
+
+            this.stopChatPolling()
 
             // 关闭时把焦点还给角标，别丢在已隐藏的面板里
             if(this.element.contains(document.activeElement))
@@ -1192,6 +1246,12 @@ export class Points
             if(pane)
                 this.renderPane(pane)
         }
+
+        // Chat 轮询跟着当前标签开关
+        if(this.panelOpen && this.activePane === 'chat')
+            this.startChatPolling()
+        else
+            this.stopChatPolling()
     }
 
     renderPanel()
@@ -1208,9 +1268,209 @@ export class Points
             this.renderPane(pane)
     }
 
+    // ---- 聊天 ----
+
+    renderChat(pane)
+    {
+        pane.innerHTML = `
+            <div class="chat">
+                <div class="chat-log js-chat-log"></div>
+                <form class="chat-form js-chat-form">
+                    <input class="js-chat-input" type="text" maxlength="200" autocomplete="off" spellcheck="false" placeholder="说点什么；@用户名 开头表示私聊" value="${escapeHtml(this.chatDraft)}">
+                    <button type="submit"${this.chatPending ? ' disabled' : ''}>发送</button>
+                </form>
+                <p class="chat-note">公共频道所有人可见；形如「@用户名 内容」只发给对方</p>
+            </div>`
+
+        const input = pane.querySelector('.js-chat-input')
+
+        input.addEventListener('input', () =>
+        {
+            this.chatDraft = input.value
+        })
+
+        pane.querySelector('.js-chat-form').addEventListener('submit', (event) =>
+        {
+            event.preventDefault()
+            this.sendChat()
+        })
+
+        this.updateChatLog(pane)
+    }
+
+    chatItemsHtml()
+    {
+        if(!this.chatMessages.length)
+            return '<p class="chat-empty">还没有消息，说第一句吧</p>'
+
+        return this.chatMessages.map((message) =>
+        {
+            // 系统播报：居中灰字，不带昵称和时间
+            if(message.from && message.from.username === '__system__')
+                return `<div class="chat-item is-system"><span class="chat-system">${escapeHtml(message.body)}</span></div>`
+
+            const time = new Date(message.at).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hour12: false })
+            const initial = escapeHtml(String(message.from.name || message.from.username || '?').slice(0, 1))
+            const target = message.to ? `<span class="chat-target">@${escapeHtml(message.to.name || message.to.username)}</span>` : ''
+
+            return `
+                <div class="chat-item${message.mine ? ' is-mine' : ''}${message.to ? ' is-dm' : ''}">
+                    <span class="chat-avatar">${initial}</span>
+                    <div class="chat-body">
+                        <div class="chat-meta">
+                            <span class="chat-name">${escapeHtml(message.from.name)}</span>
+                            ${target}
+                            <span class="chat-time">${time}</span>
+                        </div>
+                        <div class="chat-text">${escapeHtml(message.body)}</div>
+                    </div>
+                </div>`
+        }).join('')
+    }
+
+    updateChatLog(pane)
+    {
+        const log = pane?.querySelector('.js-chat-log')
+
+        if(!log)
+            return
+
+        log.innerHTML = this.chatItemsHtml()
+        log.scrollTop = log.scrollHeight
+    }
+
+    async fetchChat()
+    {
+        if(!this.account)
+            return
+
+        const result = await this.account.request(`/api/chat?since=${this.chatSince}`)
+
+        if(!result.ok || !result.data)
+            return
+
+        const messages = Array.isArray(result.data.messages) ? result.data.messages : []
+
+        if(messages.length)
+        {
+            this.chatMessages.push(...messages)
+
+            // 只在内存里留最近 200 条，太长的历史没必要来回滚
+            if(this.chatMessages.length > 200)
+                this.chatMessages = this.chatMessages.slice(-200)
+
+            this.chatSince = this.chatMessages[this.chatMessages.length - 1].id
+            this.updateChatDot(0)
+        }
+
+        if(this.panelOpen && this.activePane === 'chat')
+            this.updateChatLog(this.paneElements.find((element) => element.dataset.pane === 'chat'))
+    }
+
+    async sendChat()
+    {
+        if(this.chatPending)
+            return
+
+        const text = this.chatDraft.trim()
+
+        if(!text)
+            return
+
+        // 「@用户名 内容」= 私聊，其余走公共频道
+        const match = text.match(/^@([\u4e00-\u9fa5A-Za-z0-9_-]{2,16})\s+([\s\S]+)$/)
+        const to = match ? match[1] : ''
+        const body = (match ? match[2] : text).trim()
+
+        if(!body)
+        {
+            this.toast('消息不能为空')
+            return
+        }
+
+        if(body.length > 200)
+        {
+            this.toast('消息最多 200 字')
+            return
+        }
+
+        this.chatPending = true
+
+        const result = await this.account.request('/api/chat', { body: { body, to } })
+
+        this.chatPending = false
+
+        if(!result.ok)
+        {
+            this.toast(
+                result.error === 'notRegistered' ? '找不到这个用户'
+                    : result.error === 'self' ? '不能发给自己'
+                        : result.error === 'network' ? '网络错误，发送失败' : '发送失败'
+            )
+            return
+        }
+
+        this.chatDraft = ''
+
+        const pane = this.paneElements.find((element) => element.dataset.pane === 'chat')
+        const input = pane?.querySelector('.js-chat-input')
+
+        if(input)
+            input.value = ''
+
+        await this.fetchChat()
+    }
+
+    updateChatDot(count)
+    {
+        this.chatUnread = count
+        this.chatDotElement.hidden = !count
+        this.chatDotElement.textContent = count > 9 ? '9+' : (count ? String(count) : '')
+    }
+
+    async refreshChatUnread()
+    {
+        if(!this.account || document.hidden)
+            return
+
+        const result = await this.account.request('/api/chat/unread')
+
+        if(result.ok && result.data)
+            this.updateChatDot(Number(result.data.count) || 0)
+    }
+
+    startChatPolling()
+    {
+        this.stopChatPolling()
+
+        // 面板停在 Chat 页才轮询，3 秒一次
+        this.chatTimer = window.setInterval(() =>
+        {
+            this.fetchChat()
+        }, 3000)
+    }
+
+    stopChatPolling()
+    {
+        if(this.chatTimer)
+        {
+            window.clearInterval(this.chatTimer)
+            this.chatTimer = null
+        }
+    }
+
     renderPane(pane)
     {
         const name = pane.dataset.pane
+
+        // Chat 页有输入框：结构只建一次，之后靠 updateChatLog 增量刷新，别每 3 秒把光标顶掉
+        if(name === 'chat')
+        {
+            if(!pane.querySelector('.js-chat-log'))
+                this.renderChat(pane)
+
+            return
+        }
 
         // transfer 页有输入框，必须按当前输入重建；其余页面数据没变就不重绘，
         // 避免 30 秒同步一次把正在看的流水/排行榜滚动位置顶回顶部
@@ -1256,6 +1516,20 @@ export class Points
                         <div class="rule-hint" data-i18n="points.rules.bugfixHint">From 250, depending on difficulty</div>
                     </div>
                     <div class="rule-value" data-i18n="points.rules.bugfixValue">+250</div>
+                </div>
+                <div class="rule-row">
+                    <div class="rule-info">
+                        <div class="rule-title" data-i18n="points.rules.teach">Teach your project</div>
+                        <div class="rule-hint" data-i18n="points.rules.teachHint">Teach classmates your project work or skills</div>
+                    </div>
+                    <div class="rule-value" data-i18n="points.rules.teachValue">+2000</div>
+                </div>
+                <div class="rule-row">
+                    <div class="rule-info">
+                        <div class="rule-title" data-i18n="points.rules.qa">Answer questions</div>
+                        <div class="rule-hint" data-i18n="points.rules.qaHint">Help classmates with their questions</div>
+                    </div>
+                    <div class="rule-value" data-i18n="points.rules.qaValue">+200 min</div>
                 </div>
             </div>
             <div class="rules-note" data-i18n="points.rules.note">Points are granted after review.</div>

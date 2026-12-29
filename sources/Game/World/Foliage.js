@@ -5,16 +5,18 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
 import { remap } from '../utilities/maths.js'
 import { MeshDefaultMaterial } from '../Materials/MeshDefaultMaterial.js'
 import { alea } from 'seedrandom'
+import { inAnyRect } from './territoryClear.js'
 
 const rng = new alea('foliage')
 
 export class Foliage
 {
-    constructor(references, colorANode, colorBNode, seeThrough = false)
+    constructor(references, colorANode, colorBNode, seeThrough = false, clearRects = [])
     {
         this.game = Game.getInstance()
 
         this.references = references
+        this.clearRects = clearRects
         this.colorANode = colorANode
         this.colorBNode = colorBNode
         this.seeThrough = seeThrough
@@ -176,10 +178,17 @@ export class Foliage
         {
             const size = _child.scale.x
 
+            // 「划地盘」清除矩形内的叶片实例丢弃；rng 照旧消费，保证矩形外布局不漂移
+            const culled = inAnyRect(_child.position.x, _child.position.z, this.clearRects)
+
             const object = new THREE.Object3D()
             
             // Rotate randomly but always facing the camera default angle
             const angle = Math.PI * 2 * rng()
+
+            if(culled)
+                continue
+
             object.up.set(Math.sin(angle), Math.cos(angle), 0)
             object.lookAt(towardCamera)
 

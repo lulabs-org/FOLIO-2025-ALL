@@ -5,14 +5,16 @@ import { remap, smoothstep } from '../utilities/maths.js'
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { MeshDefaultMaterial } from '../Materials/MeshDefaultMaterial.js'
 import { alea } from 'seedrandom'
+import { inAnyRect } from './territoryClear.js'
 
 const rng = new alea('flowers')
 
 export class Flowers
 {
-    constructor()
+    constructor(clearRects = [])
     {
         this.game = Game.getInstance()
+        this.clearRects = clearRects
 
         // Debug
         if(this.game.debug.active)
@@ -53,8 +55,12 @@ export class Flowers
         {
             const clusterPosition = reference.position
 
+            // 「划地盘」清除矩形内的花簇丢弃；rng 照旧消费，保证矩形外布局不漂移
+            const culled = inAnyRect(clusterPosition.x, clusterPosition.z, this.clearRects)
+
             const clusterCount = 3 + Math.floor(rng() * 8)
             // const clusterCount = 1
+            const clusterMatrices = []
             for(let j = 0; j < clusterCount; j++)
             {
                 // Transform matrix
@@ -73,8 +79,12 @@ export class Flowers
                 
                 object.updateMatrix()
 
-                this.transformMatrices.push(object.matrix)
+                clusterMatrices.push(object.matrix)
             }
+
+            if(!culled)
+                this.transformMatrices.push(...clusterMatrices)
+
             i++
         }
     }

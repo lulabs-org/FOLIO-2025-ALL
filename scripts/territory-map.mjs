@@ -19,7 +19,7 @@ const territories = [
     { name: '唐一琳', color: '#00e5ff', rect: { x0: 16,    x1: 86,    z0: -37,   z1: 27.4 } },
     { name: '丁浩宸', color: '#00c853', rect: { x0: -6.5,  x1: 46.5,  z0: -73.3, z1: -40.3 } },
     { name: '龚浩翔', color: '#2979ff', rect: { x0: -96,   x1: -13.5, z0: 23,    z1: 80 } },
-    { name: '陈艾琳', color: '#d500f9', rect: { x0: -96,   x1: -12,   z0: -6,    z1: 46 } },
+    { name: '陈艾琳', color: '#d500f9', rect: { x0: -96,   x1: -12,   z0: -6,    z1: 22 } },
     { name: '黄骁',   color: '#b0bec5', rect: { x0: -94,   x1: -74,   z0: 81,    z1: 95 } },
     { name: '叶俊',   color: '#ff1744', rect: { x0: -42,   x1: 10,    z0: -8,    z1: 22 } },
 ]

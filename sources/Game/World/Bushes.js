@@ -5,13 +5,13 @@ import { Game } from '../Game.js'
 
 export class Bushes
 {
-    constructor()
+    constructor(clearRects = [])
     {
         this.game = Game.getInstance()
 
         this.colorANode = uniform(color('#b4b536'))
         this.colorBNode = uniform(color('#d8cf3b'))
-        this.foliage = new Foliage(this.game.resources.bushesReferences.scene.children, this.colorANode, this.colorBNode)
+        this.foliage = new Foliage(this.game.resources.bushesReferences.scene.children, this.colorANode, this.colorBNode, false, clearRects)
 
         // Debug
         if(this.game.debug.active)

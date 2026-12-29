@@ -32,6 +32,10 @@ import { Spiderman } from './Spiderman.js'
 import { Dog } from './Dog.js'
 import { PandoraFence } from './PandoraFence.js'
 import { Territory } from './Territory.js'
+import { TerritoryGround } from './TerritoryGround.js'
+import { TerritoryModels } from './TerritoryModels.js'
+import { TerritoryAlert } from './TerritoryAlert.js'
+import { getClearRects } from './territoryClear.js'
 import { Boats } from './Boats.js'
 import { COMMAND_BASE_CONFIG } from './commandBaseConfig.js'
 import { Agent } from './Agent.js'
@@ -52,7 +56,7 @@ export class World
         // this.setTestShadow()
     }
 
-    step(step)
+    async step(step)
     {
         if(step === 0)
         {
@@ -78,11 +82,13 @@ export class World
             this.fireballs = new Fireballs()
             this.snow = new Snow()
             this.visualTornado = new VisualTornado()
-            this.bushes = new Bushes()
-            this.birchTrees = new Trees('Birch Tree', this.game.resources.birchTreesVisualModel.scene, this.filterSceneryOutside(this.game.resources.birchTreesReferencesModel.scene.children), '#ff4f2b', '#ff903f')
-            this.oakTrees = new Trees('Oak Tree', this.game.resources.oakTreesVisualModel.scene, this.filterSceneryOutside(this.game.resources.oakTreesReferencesModel.scene.children), '#b4b536', '#d8cf3b')
-            this.cherryTrees = new Trees('Cherry Tree', this.game.resources.cherryTreesVisualModel.scene, this.filterSceneryOutside(this.game.resources.cherryTreesReferencesModel.scene.children), '#ff6d6d', '#ff9990')
-            this.flowers = new Flowers()
+            // 「划地盘」clear:true 的领地内不种植被（草由 Grass 着色器掩码处理）
+            const clearRects = await getClearRects()
+            this.bushes = new Bushes(clearRects)
+            this.birchTrees = new Trees('Birch Tree', this.game.resources.birchTreesVisualModel.scene, this.filterSceneryOutside(this.game.resources.birchTreesReferencesModel.scene.children), '#ff4f2b', '#ff903f', clearRects)
+            this.oakTrees = new Trees('Oak Tree', this.game.resources.oakTreesVisualModel.scene, this.filterSceneryOutside(this.game.resources.oakTreesReferencesModel.scene.children), '#b4b536', '#d8cf3b', clearRects)
+            this.cherryTrees = new Trees('Cherry Tree', this.game.resources.cherryTreesVisualModel.scene, this.filterSceneryOutside(this.game.resources.cherryTreesReferencesModel.scene.children), '#ff6d6d', '#ff9990', clearRects)
+            this.flowers = new Flowers(clearRects)
             this.bricks = new Bricks()
             this.fences = new Fences()
             this.benches = new Benches()
@@ -99,6 +105,9 @@ export class World
             this.dog = null
             this.pandoraFence = new PandoraFence()
             this.territory = new Territory()
+            this.territoryGround = new TerritoryGround()
+            this.territoryModels = new TerritoryModels()
+            this.territoryAlert = new TerritoryAlert()
             this.agent = new Agent()
             this.bbqStall = new BbqStall()
 
@@ -127,8 +136,10 @@ export class World
         const cb = '?cb=1'
 
         this.game.resourcesLoader.load([
-            // 角色模型最大（约 6.5MB），排在最前面先下载，下车时基本已就绪
-            [ 'characterModel', `character/character${suffix}.glb${cb}`, 'gltf' ],
+            // 角色模型最大，排在最前面先下载，下车时基本已就绪
+            // 地球用人类，月球用宇航员，两套模型骨架与动作一致
+            [ 'characterModel', `character/man-rigged.glb${cb}`, 'gltf' ],
+            [ 'characterModelMoon', `character/moon-man-rigged.glb${cb}`, 'gltf' ],
             [ 'vehicle', `vehicle/revuelto${suffix}.glb${cb}`, 'gltf' ],
             [ 'areasModel', `areas/areas${suffix}.glb${cb}`, 'gltf' ],
             [ 'spidermanModel', `spiderman/spiderman${suffix}.glb${cb}`, 'gltf' ],
@@ -140,6 +151,9 @@ export class World
             // 玩家角色：模型到位后填进 Character 的占位容器
             if(resources.characterModel && this.game.character)
                 this.game.character.setModel(resources.characterModel)
+
+            if(resources.characterModelMoon && this.game.character)
+                this.game.character.setModel(resources.characterModelMoon)
 
             // 纯装饰模型：资源到位再建，失败就不出现，不影响玩法
             if(resources.spidermanModel && !this.spiderman)
