@@ -305,6 +305,10 @@ export class View
 
         this.game.inputs.events.on('zoom', (action) =>
         {
+            // 模态打开时（如指挥基地的 chat/iframe、地图等），滚轮只作用于模态内部，不缩放视角
+            if(this.game.modals && this.game.modals.current)
+                return
+
             this.zoom.baseRatio -= action.value * this.zoom.sensitivity
             this.zoom.baseRatio = clamp(this.zoom.baseRatio, 0, 1)
         })
