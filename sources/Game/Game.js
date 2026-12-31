@@ -56,6 +56,7 @@ import { Map } from './Map.js'
 import { Train } from './World/Train.js'
 import { Points } from './Points.js'
 import { RemotePlayers } from './RemotePlayers.js'
+import { Astronaut } from './World/Astronaut.js'
 
 export class Game
 {
@@ -286,6 +287,9 @@ export class Game
         this.world.loadDeferredResources()
         this.remotePlayers = new RemotePlayers()
         this.points = new Points()
+
+        // 跑道旁溜达的宇航员 NPC（用 SkeletonUtils 克隆绑骨角色，自带走路/跑步动画）
+        this.astronaut = new Astronaut()
 
         // 指挥基地（AI 对话终端）：必须在 world.step(1) 之后——那时 floor / interactivePoints / materials 才都就绪
         this.commandBase = new CommandBase()
